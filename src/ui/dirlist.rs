@@ -113,7 +113,7 @@ fn cmp_nodes(tree: &Tree, sort: Sort, a: NodeId, b: NodeId) -> Ordering {
     let asize = || x.asize().cmp(&y.asize());
     let items = || x.items().cmp(&y.items());
     let mtime = || {
-        let m = |id| tree.ext(id).map_or(0, |e| e.mtime);
+        let m = |id| tree.latest_mtime(id).unwrap_or(0);
         m(a).cmp(&m(b))
     };
     let r = match sort.col {

@@ -1,18 +1,29 @@
 //! Reading one directory: everything a scan learns about its entries.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use super::sched::Scheduler;
 use crate::model::{Ext, Flags};
 use crate::scan::exclude::has_cachedir_tag;
 use crate::scan::{Cancel, Item, ScanOptions};
-use crate::sys;
+use crate::sys::{self, Kind, Meta, RawEntry};
 
 /// Unit of `st_blocks`.
 const BLOCK_SIZE: u64 = 512;
+
+/// Directories with more entries than this are inspected by several
+/// threads, in chunks of [`CHUNK`] entries.
+pub(super) const SPLIT_THRESHOLD: usize = 4096;
+pub(super) const CHUNK: usize = 2048;
+
+/// On rotating disks, directories with more entries than this are
+/// inspected in inode order, which keeps the disk head moving forward.
+const INODE_ORDER_THRESHOLD: usize = 10_000;
 
 /// Linux pseudo filesystem magic numbers excluded by `--exclude-kernfs`.
 #[cfg(target_os = "linux")]
@@ -41,12 +52,45 @@ pub(super) struct Ctx {
     /// How many directories background threads may keep open; the emitter
     /// is never limited, so the scan always makes progress.
     pub dir_budget: usize,
+    /// Whether each device seen so far is a rotating disk.
+    rotational: Mutex<HashMap<u64, bool>>,
 }
 
 impl Ctx {
+    pub fn new(opts: ScanOptions, root_dev: u64, cancel: Cancel, dir_budget: usize) -> Ctx {
+        Ctx {
+            opts,
+            root_dev,
+            cancel,
+            open_dirs: Arc::new(AtomicUsize::new(0)),
+            dir_budget,
+            rotational: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub fn may_open_dir(&self) -> bool {
         self.open_dirs.load(Ordering::Relaxed) < self.dir_budget
     }
+
+    fn is_rotational(&self, dev: u64) -> bool {
+        *self
+            .rotational
+            .lock()
+            .expect("rotational cache poisoned")
+            .entry(dev)
+            .or_insert_with(|| device_is_rotational(dev))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn device_is_rotational(dev: u64) -> bool {
+    sys::is_rotational(dev)
+}
+
+/// Seek ordering only pays off on rotating disks, which only Linux reports.
+#[cfg(not(target_os = "linux"))]
+fn device_is_rotational(_dev: u64) -> bool {
+    false
 }
 
 /// An open directory, counted while it lives.
@@ -56,11 +100,11 @@ pub(super) struct DirFd {
 }
 
 impl DirFd {
-    pub fn new(fd: OwnedFd, ctx_counter: &Arc<AtomicUsize>) -> DirFd {
-        ctx_counter.fetch_add(1, Ordering::Relaxed);
+    pub fn new(fd: OwnedFd, ctx: &Ctx) -> DirFd {
+        ctx.open_dirs.fetch_add(1, Ordering::Relaxed);
         DirFd {
             fd,
-            open_dirs: Arc::clone(ctx_counter),
+            open_dirs: Arc::clone(&ctx.open_dirs),
         }
     }
 
@@ -106,69 +150,40 @@ impl RawListing {
     }
 }
 
-/// The device number as an unsigned value. `dev_t` is signed on some
-/// platforms; the bit pattern is kept, as the number is only an identifier.
-#[allow(clippy::unnecessary_cast)]
-pub(super) fn dev_of(st: &libc::stat) -> u64 {
-    st.st_dev as u64
-}
-
-/// The file mode, which always fits in 16 bits; `mode_t` is wider on some
-/// platforms.
-#[allow(clippy::unnecessary_cast)]
-fn mode_of(st: &libc::stat) -> u16 {
-    st.st_mode as u16
-}
-
-pub(super) fn is_dir_mode(st: &libc::stat) -> bool {
-    st.st_mode & libc::S_IFMT == libc::S_IFDIR
-}
-
-/// An item with nothing known about it yet.
-fn blank(name: Box<[u8]>) -> Item {
-    Item {
-        name,
-        flags: Flags::NONE,
-        size: 0,
-        asize: 0,
-        ino: 0,
-        dev: 0,
-        ext: None,
-    }
-}
-
 /// Fills in everything that follows from a successful stat call.
-pub(super) fn apply_stat(item: &mut Item, st: &libc::stat, ctx: &Ctx) {
-    item.ino = st.st_ino;
-    item.dev = dev_of(st);
-    let kind = st.st_mode & libc::S_IFMT;
-    if kind == libc::S_IFREG {
-        item.flags.insert(Flags::FILE);
-    } else if kind == libc::S_IFDIR {
-        item.flags.insert(Flags::DIR);
+pub(super) fn apply_meta(item: &mut Item, m: &Meta, ctx: &Ctx) {
+    item.ino = m.ino;
+    item.dev = m.dev;
+    match m.kind {
+        Kind::File => item.flags.insert(Flags::FILE),
+        Kind::Dir => {
+            item.flags.insert(Flags::DIR);
+            item.stamp = Some(m.stamp());
+        }
+        Kind::Symlink | Kind::Other => {}
     }
-    if kind != libc::S_IFDIR && st.st_nlink > 1 {
+    if m.kind != Kind::Dir && m.nlink > 1 {
         item.flags.insert(Flags::HLNKC);
     }
     if ctx.opts.same_fs && item.dev != ctx.root_dev {
         item.flags.insert(Flags::OTHFS);
     }
     if !item.flags.intersects(Flags::EXCLUDED_ANY) {
-        item.size = (st.st_blocks as u64).saturating_mul(BLOCK_SIZE);
-        item.asize = st.st_size as u64;
+        item.size = m.blocks.saturating_mul(BLOCK_SIZE);
+        item.asize = m.size;
     }
     item.ext = Some(Ext {
         // The export format only knows non-negative timestamps; times before
         // the epoch are stored as the epoch.
-        mtime: u64::try_from(st.st_mtime).unwrap_or(0),
-        uid: st.st_uid,
-        gid: st.st_gid,
-        mode: mode_of(st),
+        mtime: u64::try_from(m.mtime).unwrap_or(0),
+        uid: m.uid,
+        gid: m.gid,
+        mode: m.mode,
     });
 }
 
 /// Opens and reads the directory of a task.
-pub(super) fn list_task(task: Task, ctx: &Ctx) -> RawListing {
+pub(super) fn list_task(task: Task, ctx: &Ctx, sched: &Scheduler) -> RawListing {
     let Task { parent, name, path } = task;
     let fd = match sys::open_dir_at(parent.fd(), &name) {
         Ok(fd) => fd,
@@ -176,41 +191,63 @@ pub(super) fn list_task(task: Task, ctx: &Ctx) -> RawListing {
     };
     // The parent is only needed to open this directory.
     drop(parent);
-    let names = match sys::read_names(fd.as_fd()) {
-        Ok(names) => names,
+    let listed = match sys::list_dir(fd.as_fd()) {
+        Ok(listed) => listed,
         Err(_) => return RawListing::failed(),
     };
-    let dir = Arc::new(DirFd::new(fd, &ctx.open_dirs));
-    let mut listing = list_entries(&dir, &path, names.names, ctx);
-    listing.error |= names.incomplete;
+    let dir = Arc::new(DirFd::new(fd, ctx));
+    let mut listing = list_entries(&dir, &path, listed.entries, ctx, sched);
+    listing.error |= listed.incomplete;
     listing
 }
 
-/// Inspects the entries `names` of the open directory `dir` at `dir_path`.
-/// Stops early when the scan is cancelled.
+/// Inspects the entries of the open directory `dir` at `dir_path`. Large
+/// directories are shared with idle threads of `sched`. Stops early when
+/// the scan is cancelled.
 pub(super) fn list_entries(
     dir: &Arc<DirFd>,
     dir_path: &[u8],
-    names: Vec<CString>,
+    raw: Vec<RawEntry>,
     ctx: &Ctx,
+    sched: &Scheduler,
 ) -> RawListing {
-    let mut entries = Vec::with_capacity(names.len());
-    let mut path = dir_path.to_vec();
-    if path != b"/" {
-        path.push(b'/');
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    if raw.len() > INODE_ORDER_THRESHOLD
+        && let Ok(m) = sys::fstat(dir.fd())
+        && ctx.is_rotational(m.dev)
+    {
+        order.sort_by_key(|&i| raw[i].ino);
     }
-    let base = path.len();
-    for name in names {
-        if ctx.cancel.is_cancelled() {
-            break;
-        }
-        path.truncate(base);
-        path.extend_from_slice(name.to_bytes());
-        let (item, descend) = inspect(dir.fd(), &name, &path, ctx);
-        let descend = descend.then(|| Task {
-            parent: Arc::clone(dir),
-            name,
-            path: path.clone(),
+    let job = Inspection {
+        dir: Arc::clone(dir),
+        dir_path: dir_path.to_vec(),
+        raw,
+        order,
+    };
+    let inspected: Vec<Option<(Item, bool)>> =
+        if job.raw.len() > SPLIT_THRESHOLD && ctx.opts.threads.get() > 1 {
+            sched.inspect_shared(job, ctx)
+        } else {
+            let mut out: Vec<Option<(Item, bool)>> = std::iter::repeat_with(|| None)
+                .take(job.raw.len())
+                .collect();
+            job.inspect_range(0..job.order.len(), ctx, &mut |i, r| out[i] = Some(r));
+            out
+        };
+    // A cancelled scan leaves gaps; the emitter notices the cancellation.
+    let mut entries = Vec::with_capacity(inspected.len());
+    for (item, descend) in inspected.into_iter().flatten() {
+        let descend = descend.then(|| {
+            let mut path = dir_path.to_vec();
+            if path != b"/" {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&item.name);
+            Task {
+                parent: Arc::clone(dir),
+                name: CString::new(item.name.clone()).expect("names contain no NUL"),
+                path,
+            }
         });
         entries.push(Entry { item, descend });
     }
@@ -220,25 +257,68 @@ pub(super) fn list_entries(
     }
 }
 
+/// The entries of one directory, to be inspected in `order`.
+pub(super) struct Inspection {
+    dir: Arc<DirFd>,
+    dir_path: Vec<u8>,
+    pub raw: Vec<RawEntry>,
+    /// Indices into `raw`, in the order to inspect them.
+    pub order: Vec<usize>,
+}
+
+impl Inspection {
+    /// Inspects the entries at positions `range` of the order and reports
+    /// each result with its index in `raw`.
+    pub fn inspect_range(
+        &self,
+        range: std::ops::Range<usize>,
+        ctx: &Ctx,
+        put: &mut dyn FnMut(usize, (Item, bool)),
+    ) {
+        let mut path = self.dir_path.clone();
+        if path != b"/" {
+            path.push(b'/');
+        }
+        let base = path.len();
+        for &i in &self.order[range] {
+            if ctx.cancel.is_cancelled() {
+                return;
+            }
+            let entry = &self.raw[i];
+            path.truncate(base);
+            path.extend_from_slice(entry.name.to_bytes());
+            put(i, inspect(self.dir.fd(), entry, &path, ctx));
+        }
+    }
+}
+
 /// Everything about one entry, and whether to descend into it.
-fn inspect(dir: BorrowedFd<'_>, name: &CStr, path: &[u8], ctx: &Ctx) -> (Item, bool) {
+fn inspect(dir: BorrowedFd<'_>, entry: &RawEntry, path: &[u8], ctx: &Ctx) -> (Item, bool) {
     let opts = &ctx.opts;
-    let mut item = blank(name.to_bytes().into());
+    let name = entry.name.as_c_str();
+    let mut item = Item::blank(name.to_bytes().into());
     if opts.excludes.matches(path) {
         item.flags.insert(Flags::EXL);
     }
 
-    let mut st = None;
+    let mut meta = None;
     if !item.flags.contains(Flags::EXL) {
-        match sys::stat_at(dir, name, false) {
-            Ok(s) => st = Some(s),
-            Err(_) => item.flags.insert(Flags::ERR),
+        if entry.error {
+            item.flags.insert(Flags::ERR);
+        } else {
+            match entry.meta {
+                Some(m) => meta = Some(m),
+                None => match sys::stat_at(dir, name, false) {
+                    Ok(m) => meta = Some(m),
+                    Err(_) => item.flags.insert(Flags::ERR),
+                },
+            }
         }
     }
 
-    if let Some(s) = &st
+    if let Some(m) = &meta
         && opts.exclude_kernfs
-        && is_dir_mode(s)
+        && m.kind == Kind::Dir
     {
         match is_kernfs(dir, name) {
             Ok(true) => item.flags.insert(Flags::KERNFS),
@@ -254,12 +334,12 @@ fn inspect(dir: BorrowedFd<'_>, name: &CStr, path: &[u8], ctx: &Ctx) -> (Item, b
         }
     }
 
-    if let Some(s) = st.filter(|_| !item.flags.intersects(Flags::ERR | Flags::EXL)) {
-        let target = (opts.follow_symlinks && s.st_mode & libc::S_IFMT == libc::S_IFLNK)
+    if let Some(m) = meta.filter(|_| !item.flags.intersects(Flags::ERR | Flags::EXL)) {
+        let target = (opts.follow_symlinks && m.kind == Kind::Symlink)
             .then(|| sys::stat_at(dir, name, true).ok())
             .flatten()
-            .filter(|t| !is_dir_mode(t));
-        apply_stat(&mut item, target.as_ref().unwrap_or(&s), ctx);
+            .filter(|t| t.kind != Kind::Dir);
+        apply_meta(&mut item, target.as_ref().unwrap_or(&m), ctx);
     }
 
     let skip = Flags::ERR | Flags::EXCLUDED_ANY;
@@ -295,4 +375,108 @@ fn is_firmlink(path: &[u8]) -> io::Result<bool> {
 #[cfg(not(target_os = "macos"))]
 fn is_firmlink(_path: &[u8]) -> io::Result<bool> {
     unreachable!("--exclude-firmlinks is rejected on this platform")
+}
+
+/// Turns an open root directory into a [`DirFd`] (used by the emitter).
+pub(super) fn root_dir(fd: OwnedFd, ctx: &Ctx) -> Arc<DirFd> {
+    Arc::new(DirFd::new(fd, ctx))
+}
+
+/// The contents of one directory read by path.
+pub enum DirRead {
+    /// The directory could not be opened (removed, replaced, no
+    /// permission); its parent knows what is there now.
+    Unavailable(io::Error),
+    /// The directory is now excluded by the scan options (another file
+    /// system, a cache tag, a pseudo file system): its parent decides what
+    /// it is.
+    Excluded,
+    Read {
+        /// The directory itself.
+        meta: Meta,
+        /// Reading stopped early; `entries` may be incomplete.
+        incomplete: bool,
+        /// Every entry, and whether it is a directory to read in turn.
+        entries: Vec<(Item, bool)>,
+    },
+}
+
+/// Reads single directories by path with the same rules as a scan; used to
+/// verify cached data.
+pub struct DirReader {
+    ctx: Ctx,
+}
+
+impl DirReader {
+    /// `root_dev` is the device of the top-level directory, for `-x`.
+    pub fn new(opts: ScanOptions, root_dev: u64, cancel: Cancel) -> DirReader {
+        DirReader {
+            ctx: Ctx::new(opts, root_dev, cancel, usize::MAX),
+        }
+    }
+
+    /// Whether the directory's parent would no longer descend into it.
+    fn excluded(&self, fd: BorrowedFd<'_>, path: &[u8], meta: &Meta) -> bool {
+        let opts = &self.ctx.opts;
+        if opts.same_fs && meta.dev != self.ctx.root_dev {
+            return true;
+        }
+        if opts.excludes.matches(path) {
+            return true;
+        }
+        if opts.exclude_caches && crate::scan::exclude::contains_cachedir_tag(fd) {
+            return true;
+        }
+        // When a check fails, the parent's reading records the error.
+        #[cfg(target_os = "linux")]
+        if opts.exclude_kernfs && sys::fs_magic(fd).map_or(true, |m| KERNFS_MAGICS.contains(&m)) {
+            return true;
+        }
+        if opts.exclude_firmlinks && is_firmlink(path).unwrap_or(true) {
+            return true;
+        }
+        false
+    }
+
+    pub fn read(&self, path: &[u8]) -> DirRead {
+        let fd = match sys::open_dir_path(path) {
+            Ok(fd) => fd,
+            Err(e) => return DirRead::Unavailable(e),
+        };
+        let meta = match sys::fstat(fd.as_fd()) {
+            Ok(m) => m,
+            Err(e) => return DirRead::Unavailable(e),
+        };
+        if self.excluded(fd.as_fd(), path, &meta) {
+            return DirRead::Excluded;
+        }
+        let (raw, mut incomplete) = match sys::list_dir(fd.as_fd()) {
+            Ok(listed) => (listed.entries, listed.incomplete),
+            Err(_) => (Vec::new(), true),
+        };
+        let mut order: Vec<usize> = (0..raw.len()).collect();
+        if raw.len() > INODE_ORDER_THRESHOLD && self.ctx.is_rotational(meta.dev) {
+            order.sort_by_key(|&i| raw[i].ino);
+        }
+        let job = Inspection {
+            dir: Arc::new(DirFd::new(fd, &self.ctx)),
+            dir_path: path.to_vec(),
+            raw,
+            order,
+        };
+        let mut slots: Vec<Option<(Item, bool)>> = std::iter::repeat_with(|| None)
+            .take(job.raw.len())
+            .collect();
+        job.inspect_range(0..job.order.len(), &self.ctx, &mut |i, r| {
+            slots[i] = Some(r)
+        });
+        let entries: Vec<(Item, bool)> = slots.into_iter().flatten().collect();
+        // A cancelled read is incomplete.
+        incomplete |= entries.len() < job.raw.len();
+        DirRead::Read {
+            meta,
+            incomplete,
+            entries,
+        }
+    }
 }

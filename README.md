@@ -2,8 +2,12 @@
 
 An interactive disk usage analyzer for the terminal. It scans a directory,
 shows which directories use the most space, and lets you browse, inspect and
-delete files from a full-screen interface. Scans can be exported to a JSON
-file and browsed later or on another machine.
+delete files from a full-screen interface. Scans can be exported to a JSON or
+binary file and browsed later or on another machine.
+
+Later runs start instantly from a cache of the previous scan and check it
+while you browse, the directory on screen first; changes made while browsing
+show up as they happen (see [Cache and live updates](#cache-and-live-updates)).
 
 ```
 fastdu [options] [directory]
@@ -27,8 +31,9 @@ Runs on Linux, macOS and FreeBSD.
 | --- | --- |
 | `-h`, `-?`, `--help` | Print a short help message and exit. |
 | `-v`, `-V`, `--version` | Print the version and exit. |
-| `-f FILE` | Load a scan exported with `-o`. `-` reads standard input. Refresh, deletion and the shell are disabled for imported scans. |
-| `-o FILE` | Export the scan to `FILE` instead of opening the browser. `-` writes to standard output. |
+| `-f FILE` | Load a scan exported with `-o` or `-O` (the format is recognized). `-` reads standard input. Checking again, deletion and the shell are disabled for imported scans. |
+| `-o FILE` | Export the scan to `FILE` as JSON instead of opening the browser. `-` writes to standard output. |
+| `-O FILE` | Like `-o`, in the compact binary format: several times smaller and faster to write and read. |
 | `-e` | Extended information: also record ownership, permissions and modification time, enabling the mtime column (`m`) and sorting (`M`). Needed both when exporting and when importing. |
 
 ### Interface
@@ -57,6 +62,13 @@ Runs on Linux, macOS and FreeBSD.
 | `--exclude-kernfs` | (Linux) Exclude pseudo filesystems: binfmt, bpf, cgroup, cgroup2, debugfs, devpts, proc, pstore, securityfs, selinuxfs, sysfs, tracefs. |
 | `--exclude-firmlinks` | (macOS) Exclude firmlinks. |
 
+### Cache
+
+| Option | Description |
+| --- | --- |
+| `--no-cache` | Neither read nor write the cache. Changes are still checked and watched while browsing. |
+| `--cache-dir DIR` | Keep caches in `DIR` instead of `$XDG_CACHE_HOME/fastdu` (or `~/.cache/fastdu`). |
+
 Options can be clustered (`-1xo-`) and short option arguments attached
 (`-ofile`). Long options take `--opt=value` or `--opt value`. `--` ends option
 processing.
@@ -80,7 +92,7 @@ processing.
 | `m` | Toggle the modification time column (`-e`) |
 | `e` | Show/hide hidden files (dot files, `~` backups) and excluded items |
 | `i` | Information about the selected item; with hard links, `2` or `right` lists the other links |
-| `r` | Rescan the current directory |
+| `r` | Check the current directory and everything below it again |
 | `d` | Delete the selected item |
 | `b` | Start a shell in the current directory |
 | `?` | Help |
@@ -97,7 +109,7 @@ shown, with the options to abort, ignore, or ignore all further errors.
 
 ## Flags
 
-The character in front of an item means:
+The first character in front of an item means:
 
 | Flag | Meaning |
 | --- | --- |
@@ -110,6 +122,43 @@ The character in front of an item means:
 | `@` | Neither a regular file nor a directory (symlink, socket, ...) |
 | `H` | A file with more than one hard link |
 | `e` | Empty directory |
+
+A `~` in the second column (and a dimmed size) marks an item that has not
+been checked yet in this session: its size comes from the cache, or a change
+was reported and it is being read again. The footer starts with `~` while
+anything below the directory on screen is unchecked, and the line under the
+title counts the directories still to check. The info window (`i`) shows
+whether an item is checked, and when the cache it came from was written.
+
+## Cache and live updates
+
+When the browser quits (and whenever everything has been checked), the scan is
+saved in the cache directory, one file per scanned directory and set of scan
+options (`-x`, exclusions, `-L`, `-e`...), readable only by you. The 16 most
+recently written caches are kept. A scan of a directory below a cached one
+starts from that cache too.
+
+The next run shows the cached data at once and reads every directory again
+in the background, by the user's focus: the directory on screen first, then
+the directories shown in it from top to bottom, then directories known to
+have changed, then the rest below the directory on screen (largest first),
+then its parents and their other directories. Moving elsewhere moves the
+reading along within milliseconds. Directories whose list of entries changed
+since the cache was written are found first by comparing their change times;
+files that grew in place are found when their directory is read.
+
+While browsing, changes are reported by the system as they happen:
+
+- Linux, as root: fanotify watches the scanned filesystems as a whole.
+- Linux otherwise: inotify watches the directory on screen and the largest
+  directories below it, within a share of the user's watch limit.
+- macOS: FSEvents watches everything below the scanned directory. Its
+  persistent history also tells, on the next run, which directories changed
+  while no browser ran, so only those are read again.
+
+Once everything is checked, the whole tree is read again slowly in the
+background (one directory at a time, a pass a minute), which catches what no
+watcher reported. Damaged caches are reported and replaced by a new scan.
 
 ## Hard links
 
@@ -128,9 +177,9 @@ fastdu -o- | tee scan.json | fastdu -f-
 ssh -C host fastdu -o- / | fastdu -f-
 ```
 
-## Export format
+## Export formats
 
-The export is a JSON array: the major format version `1`, the minor version,
+The JSON export (`-o`) is an array: the major format version `1`, the minor version,
 a metadata object, and the top-level directory. A directory is an array whose
 first element describes the directory and whose remaining elements are its
 contents; any other item is an object. Item fields:
@@ -149,6 +198,11 @@ contents; any other item is an object. Item fields:
 
 Unknown fields are ignored on import. Excluded and unreadable items were never
 inspected, so their type is unknown.
+
+The binary export (`-O`) is the format of the cache: a header (format
+version, top-level path, scan options, creation time), then the items depth
+first in an LZ4 frame with checksums. Damaged or truncated files are rejected
+rather than partly loaded.
 
 ## Exit status
 

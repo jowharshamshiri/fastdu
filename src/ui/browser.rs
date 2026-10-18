@@ -48,7 +48,11 @@ pub struct Browser {
     show_items: bool,
     show_mtime: bool,
     info: Info,
-    message: Option<&'static str>,
+    message: Option<String>,
+    /// When the cache the tree was loaded from was written.
+    cached_since: Option<u64>,
+    /// Height of the screen last drawn on.
+    screen_rows: i32,
 }
 
 impl Default for Browser {
@@ -61,6 +65,8 @@ impl Default for Browser {
             show_mtime: false,
             info: Info::default(),
             message: None,
+            cached_since: None,
+            screen_rows: 0,
         }
     }
 }
@@ -92,12 +98,14 @@ fn flag_char(node: &Node) -> char {
 }
 
 /// Draws a size as `xxx.x UNIT`, with the number in the number color of
-/// `role` and the unit in `role`.
+/// `role` and the unit in `role`. Sizes not checked yet are drawn all in
+/// the stale color.
 pub fn print_size(s: &mut Screen, opts: &ViewOptions, role: Role, bytes: u64) {
     let (v, unit) = opts.fmt.scale(bytes);
     s.set(match role {
         Role::Hd => Role::NumHd,
         Role::Sel => Role::NumSel,
+        Role::Stale | Role::StaleSel => role,
         _ => Role::Num,
     });
     s.addstr(&format!("{v:5.1}"));
@@ -113,8 +121,26 @@ impl Browser {
         self.list.open(tree, dir);
     }
 
-    pub fn show_message(&mut self, msg: &'static str) {
-        self.message = Some(msg);
+    pub fn show_message(&mut self, msg: impl Into<String>) {
+        self.message = Some(msg.into());
+    }
+
+    /// Records that the tree was loaded from a cache written at `time`.
+    pub fn set_cached_since(&mut self, time: u64) {
+        self.cached_since = Some(time);
+    }
+
+    /// The directories among the rows on screen (as last drawn), top to
+    /// bottom.
+    pub fn visible_dirs(&self, tree: &Tree) -> Vec<NodeId> {
+        self.list
+            .visible_rows((self.screen_rows - 3).max(0) as usize)
+            .iter()
+            .filter_map(|&r| match r {
+                Row::Node(id) if tree[id].is_dir() => Some(id),
+                _ => None,
+            })
+            .collect()
     }
 
     fn reset_info(&mut self) {
@@ -292,7 +318,7 @@ impl Browser {
 
             Key::Char('r') => {
                 if opts.imported {
-                    self.message = Some("Directory imported from file, won't refresh.");
+                    self.show_message("Directory imported from file, won't refresh.");
                     return Action::None;
                 }
                 self.info.show = false;
@@ -331,11 +357,11 @@ impl Browser {
             }
             Key::Char('d') => {
                 if opts.read_only >= ReadOnly::NoDelete {
-                    self.message = Some("File deletion disabled in read-only mode.");
+                    self.show_message("File deletion disabled in read-only mode.");
                     return Action::None;
                 }
                 if opts.imported {
-                    self.message = Some("File deletion not available for imported directories.");
+                    self.show_message("File deletion not available for imported directories.");
                     return Action::None;
                 }
                 let Some(Row::Node(target)) = sel else {
@@ -354,11 +380,11 @@ impl Browser {
             }
             Key::Char('b') => {
                 if opts.read_only >= ReadOnly::NoShell {
-                    self.message = Some("Shell feature disabled in read-only mode.");
+                    self.show_message("Shell feature disabled in read-only mode.");
                     return Action::None;
                 }
                 if opts.imported {
-                    self.message = Some("Shell feature not available for imported directories.");
+                    self.show_message("Shell feature not available for imported directories.");
                     return Action::None;
                 }
                 if let Some(dir) = self.list.dir() {
@@ -373,6 +399,7 @@ impl Browser {
     /// Draws the browser on the whole screen.
     pub fn draw(&mut self, s: &mut Screen, tree: &Tree, opts: &ViewOptions) {
         let (rows, cols) = (s.rows(), s.cols());
+        self.screen_rows = rows;
         let sel = self.list.selected();
 
         s.set(Role::Hd);
@@ -394,10 +421,19 @@ impl Browser {
 
         s.set(Role::Default);
         s.hline(1, 0, '-', cols);
+        let pending = tree.root().map_or(0, |r| tree[r].pending());
+        let status = (pending > 0)
+            .then(|| format!(" ~ checking {} dirs ", opts.fmt.full(u64::from(pending))));
+        let status_width = status.as_ref().map_or(0, |t| t.len() as i32 + 3);
+        if let Some(text) = &status {
+            s.set(Role::Stale);
+            s.mvaddstr(1, cols - status_width, text);
+            s.set(Role::Default);
+        }
         if let Some(dir) = self.list.dir() {
             let path = tree.path_of(dir);
             let path = display_bytes(&path);
-            let shown = crop(&path, (cols - 8).max(0) as usize);
+            let shown = crop(&path, (cols - 8 - status_width).max(0) as usize);
             s.mvaddstr(1, 3, " ");
             s.set(Role::Dir);
             s.mvaddstr(1, 4, &shown);
@@ -410,7 +446,9 @@ impl Browser {
         match self.list.dir().filter(|_| sel.is_some()) {
             Some(dir) => {
                 let d = &tree[dir];
-                s.mvaddstr(rows - 1, 0, " Total disk usage: ");
+                let mark = if tree.is_current(dir) { " " } else { "~" };
+                s.mvaddstr(rows - 1, 0, mark);
+                s.addstr("Total disk usage: ");
                 print_size(s, opts, Role::Hd, d.size());
                 s.addstr("  Apparent size: ");
                 print_size(s, opts, Role::Hd, d.asize());
@@ -436,9 +474,9 @@ impl Browser {
             }
         }
 
-        if let Some(msg) = self.message {
+        if let Some(msg) = &self.message {
             s.window(6, 60, "Message");
-            s.waddstr(2, 2, msg);
+            s.waddstr(2, 2, &crop(msg, 56));
             s.waddstr(4, 34, "Press any key to continue");
         } else if let (true, Some(Row::Node(id))) = (self.info.show, sel) {
             self.draw_info(s, tree, opts, id);
@@ -467,12 +505,25 @@ impl Browser {
 
         s.set(Role::Flag.selected(selected));
         s.mvaddstr(line, 0, &node.map_or(' ', flag_char).to_string());
+        let stale = match row {
+            Row::Node(id) => !tree.is_current(id),
+            Row::Parent => false,
+        };
+        if stale {
+            s.set(Role::Stale.selected(selected));
+            s.addch('~');
+        }
         let mut x = 2;
 
         if let Some(n) = node {
             s.mv(line, x);
             let size = if self.show_asize { n.asize() } else { n.size() };
-            print_size(s, opts, base, size);
+            let role = if stale {
+                Role::Stale.selected(selected)
+            } else {
+                base
+            };
+            print_size(s, opts, role, size);
         }
         x += 10;
 
@@ -548,12 +599,13 @@ impl Browser {
         if opts.extended && self.show_mtime {
             s.mv(line, x);
             x += 27;
-            // `..` shows the open directory's own (latest) mtime.
-            let ext = tree.ext(match row {
+            // The latest modification below each item; `..` shows the open
+            // directory's.
+            let latest = tree.latest_mtime(match row {
                 Row::Parent => dir,
                 Row::Node(id) => id,
             });
-            match ext.map(|e| fmt_mtime(e.mtime)) {
+            match latest.map(fmt_mtime) {
                 Some(Some(text)) => {
                     s.set(Role::Num.selected(selected));
                     s.addstr(&format!("{text:>26}"));
@@ -601,6 +653,7 @@ impl Browser {
             }
             s.waddstr(6, 3, "   Disk usage:");
             s.waddstr(7, 3, "Apparent size:");
+            s.waddstr(8, 3, "      Checked:");
             s.bold(false);
 
             s.waddstr(2, 9, &crop(&display_bytes(node.name()), 49));
@@ -635,6 +688,15 @@ impl Browser {
                 s.set(Role::Default);
                 s.addstr(" B)");
             }
+            let checked = if tree.is_current(id) {
+                "yes".to_owned()
+            } else {
+                match self.cached_since.and_then(fmt_mtime) {
+                    Some(time) => format!("no, cached {time}"),
+                    None => "no".to_owned(),
+                }
+            };
+            s.waddstr(8, 18, &checked);
         } else {
             for (i, &other) in links.iter().enumerate().skip(self.info.start).take(6) {
                 let path = tree.path_of(other);
@@ -686,12 +748,14 @@ mod tests {
         }
     }
 
+    /// A freshly scanned item.
     fn node(name: &str, flags: Flags, size: u64) -> NewNode {
         NewNode {
             name: name.as_bytes().into(),
             flags,
             size,
             asize: size / 2,
+            verified: true,
             ..NewNode::default()
         }
     }
@@ -1014,6 +1078,60 @@ mod tests {
         assert_eq!(str_width(&row), 60);
         assert!(row.trim_end().ends_with("aaEND"));
         assert!(row.contains("..."));
+    }
+
+    #[test]
+    fn unchecked_sizes_are_marked() {
+        // /data from a cache: `big` and the top level are not checked yet,
+        // `empty` is.
+        let mut t = Tree::new(false);
+        let cached = |name: &str, flags, size| NewNode {
+            verified: false,
+            ..node(name, flags, size)
+        };
+        let root = t.insert(Attach::Root, cached("/data", Flags::DIR, 0));
+        let big = t.insert(Attach::Child(root), cached("big", Flags::DIR, 4096));
+        t.insert(Attach::Child(big), node("f", Flags::FILE, 1 << 20));
+        t.insert(Attach::Child(root), node("empty", Flags::DIR, 2048));
+        t.insert(Attach::Child(root), node("small", Flags::FILE, 1024));
+        let mut b = Browser::default();
+        b.set_cached_since(86400);
+        b.open(&mut t, root);
+        let o = opts();
+        let s = render(&mut b, &t, &o, 24, 80);
+        assert!(
+            trimmed(&s, 1).ends_with(" ~ checking 2 dirs ---"),
+            "{}",
+            trimmed(&s, 1)
+        );
+        assert_eq!(trimmed(&s, 2), " ~  1.0 MiB [###########] /big");
+        // A directory read on its own is current; the files of an
+        // unchecked directory are not.
+        assert_eq!(trimmed(&s, 3), "e   2.0 KiB [           ] /empty");
+        assert_eq!(trimmed(&s, 4), " ~  1.0 KiB [           ]  small");
+        assert!(s.cell(4, 5).style.dim && !s.cell(4, 20).style.dim && !s.cell(3, 5).style.dim);
+        assert!(trimmed(&s, 23).starts_with("~Total disk usage:"));
+
+        // The top level is read: its files are current, `big` is not.
+        t.set_verified(root, true);
+        let s = render(&mut b, &t, &o, 24, 80);
+        assert!(trimmed(&s, 1).ends_with(" ~ checking 1 dirs ---"));
+        assert_eq!(trimmed(&s, 2), " ~  1.0 MiB [###########] /big");
+        assert_eq!(trimmed(&s, 3), "e   2.0 KiB [           ] /empty");
+        assert_eq!(trimmed(&s, 4), "    1.0 KiB [           ]  small");
+        b.key(&mut t, Key::Char('i'), 24, &o);
+        let s = render(&mut b, &t, &o, 24, 80);
+        assert!(
+            s.row_text(15).contains("Checked: no, cached 1970-01-02"),
+            "{}",
+            s.row_text(15)
+        );
+
+        t.set_verified(big, true);
+        let s = render(&mut b, &t, &o, 24, 80);
+        assert_eq!(trimmed(&s, 1), format!("--- /data {}", "-".repeat(70)));
+        assert!(s.row_text(15).contains("Checked: yes"));
+        assert!(trimmed(&s, 23).starts_with(" Total disk usage:"));
     }
 
     #[test]

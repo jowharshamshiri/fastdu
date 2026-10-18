@@ -150,6 +150,13 @@ impl Session {
         Session::due(&mut self.last_draw, self.opts.update_delay)
     }
 
+    /// How long until a draw is due.
+    pub fn until_draw(&self) -> Duration {
+        self.last_draw.map_or(Duration::ZERO, |t| {
+            self.opts.update_delay.saturating_sub(t.elapsed())
+        })
+    }
+
     /// Whether pending input should be handled now.
     pub fn input_due(&mut self) -> bool {
         Session::due(&mut self.last_input, INPUT_INTERVAL)

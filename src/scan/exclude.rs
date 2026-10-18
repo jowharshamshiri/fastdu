@@ -35,6 +35,11 @@ impl Excludes {
         self.patterns.is_empty()
     }
 
+    /// The patterns, in the order they were added.
+    pub fn patterns(&self) -> impl Iterator<Item = &[u8]> {
+        self.patterns.iter().map(|p| p.as_bytes())
+    }
+
     /// Adds one pattern. Command line arguments cannot contain NUL bytes.
     pub fn add(&mut self, pattern: &[u8]) {
         self.patterns
@@ -112,12 +117,20 @@ const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806b
 pub fn has_cachedir_tag(parent: BorrowedFd<'_>, name: &CStr) -> bool {
     let mut path = name.to_bytes().to_vec();
     path.extend_from_slice(b"/CACHEDIR.TAG");
-    let path = CString::new(path).expect("name contains no NUL");
+    tag_at(parent, &CString::new(path).expect("name contains no NUL"))
+}
+
+/// Whether the open directory `dir` itself contains a valid tag.
+pub fn contains_cachedir_tag(dir: BorrowedFd<'_>) -> bool {
+    tag_at(dir, c"CACHEDIR.TAG")
+}
+
+fn tag_at(dir: BorrowedFd<'_>, path: &CStr) -> bool {
     // SAFETY: openat with a valid directory fd and NUL-terminated path; the
     // returned descriptor is owned by the OwnedFd.
     let fd = unsafe {
         libc::openat(
-            parent.as_raw_fd(),
+            dir.as_raw_fd(),
             path.as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY,
         )

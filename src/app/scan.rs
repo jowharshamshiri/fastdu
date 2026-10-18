@@ -14,6 +14,7 @@ use crate::ui::browser::Browser;
 use crate::ui::dialogs::{self, ScanView};
 use crate::ui::screen::Screen;
 use crate::ui::term::Event as Input;
+use crate::watch::Watcher;
 
 /// What happens to the items of a job on this side.
 pub(super) enum Target<'a> {
@@ -23,6 +24,8 @@ pub(super) enum Target<'a> {
         tree: &'a mut Tree,
         builder: &'a mut TreeBuilder,
         browser: &'a mut Browser,
+        /// Watches for changes while the tree is built.
+        watcher: Option<&'a mut Watcher>,
     },
     /// The job exports them itself; there is nothing to browse, so an
     /// empty browser is shown.
@@ -42,6 +45,16 @@ impl Target<'_> {
                 }
             }
             Target::Export(_) => unreachable!("an export job sends no items"),
+        }
+    }
+
+    /// Keeps up with change events while the job runs.
+    fn gather(&mut self) {
+        if let Target::Tree {
+            watcher: Some(w), ..
+        } = self
+        {
+            w.gather();
         }
     }
 
@@ -106,6 +119,7 @@ pub(super) fn drive(
             Some(ScanMsg::Finished(outcome)) => break outcome,
             None => {}
         }
+        target.gather();
         view.size = target.size();
         match session.scan_ui {
             ScanUi::None => {}

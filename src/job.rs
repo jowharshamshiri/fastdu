@@ -5,12 +5,15 @@
 //! file system or input stream operations, so the interface stays
 //! responsive, and the tree is only ever touched by it.
 
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::cache::format::{self, Encoder, HeaderMeta};
+use crate::cache::{self, Found};
+use crate::cli::ExportFormat;
 use crate::export::Exporter;
 use crate::scan::{self, Cancel, Event, Item, Outcome, Output, ScanOptions, output_error};
 
@@ -30,6 +33,8 @@ pub enum Source {
         reader: Box<dyn Read + Send>,
         name: Vec<u8>,
     },
+    /// Data remembered from an earlier run.
+    Cache(Found),
 }
 
 impl Source {
@@ -40,8 +45,37 @@ impl Source {
     fn produce(self, cancel: &Cancel, out: &mut dyn Output) -> Outcome {
         match self {
             Source::Scan { path, opts } => scan::scan(&path, &opts, cancel, out),
-            Source::Import { reader, name } => scan::import(reader, &name, cancel, out),
+            Source::Import { reader, name } => import(reader, &name, cancel, out),
+            Source::Cache(found) => cache::load(&found, cancel, out),
         }
+    }
+}
+
+/// Reads an export in either format, recognizing the binary one by its
+/// magic.
+fn import(
+    reader: Box<dyn Read + Send>,
+    name: &[u8],
+    cancel: &Cancel,
+    out: &mut dyn Output,
+) -> Outcome {
+    let mut reader = reader;
+    let mut head = Vec::with_capacity(format::MAGIC.len());
+    // A pipe may deliver the first bytes in several pieces.
+    if let Err(e) = (&mut reader)
+        .take(format::MAGIC.len() as u64)
+        .read_to_end(&mut head)
+    {
+        return Outcome::Failed {
+            path: name.to_vec(),
+            message: format!("Read error: {}", crate::errors::strerror(&e)),
+        };
+    }
+    let input = BufReader::with_capacity(256 * 1024, io::Cursor::new(head.clone()).chain(reader));
+    if format::is_binary(&head) {
+        format::import(input, name, cancel, out)
+    } else {
+        scan::import(input, name, cancel, out)
     }
 }
 
@@ -52,7 +86,10 @@ pub enum Destination {
     /// Into an export, written by the job itself.
     Export {
         out: Box<dyn Write + Send>,
+        format: ExportFormat,
         extended: bool,
+        /// Scan options fingerprint recorded in binary exports.
+        fingerprint: u64,
     },
 }
 
@@ -174,21 +211,43 @@ impl Output for Forward {
     }
 }
 
+type ExportWriter = BufWriter<Box<dyn Write + Send>>;
+
+enum Writer {
+    Json(Exporter<ExportWriter>),
+    Binary {
+        /// Boxed: the compressor's state is large.
+        encoder: Box<Encoder<ExportWriter>>,
+        extended: bool,
+    },
+}
+
 /// Writes the export and reports progress.
 struct Export {
-    exporter: Exporter<BufWriter<Box<dyn Write + Send>>>,
+    writer: Writer,
     reporter: Reporter,
 }
 
 impl Output for Export {
-    fn item(&mut self, item: Item) -> io::Result<()> {
-        self.exporter.item(&item)?;
+    fn item(&mut self, mut item: Item) -> io::Result<()> {
+        match &mut self.writer {
+            Writer::Json(e) => e.item(&item)?,
+            Writer::Binary { encoder, extended } => {
+                if !*extended {
+                    item.ext = None;
+                }
+                encoder.item(&item)?;
+            }
+        }
         self.reporter.report.items += 1;
         Ok(())
     }
 
     fn leave(&mut self) -> io::Result<()> {
-        self.exporter.leave()
+        match &mut self.writer {
+            Writer::Json(e) => e.leave(),
+            Writer::Binary { encoder, .. } => encoder.leave(),
+        }
     }
 
     fn progress(&mut self, current: &[u8], last_error: Option<&[u8]>) {
@@ -217,27 +276,63 @@ fn run(source: Source, destination: Destination, cancel: &Cancel, tx: Sender<Sca
             out.send_batch();
             outcome
         }
-        Destination::Export { out, extended } => {
+        Destination::Export {
+            out,
+            format,
+            extended,
+            fingerprint,
+        } => {
+            let out = BufWriter::with_capacity(256 * 1024, out);
+            let writer = match format {
+                ExportFormat::Json => Writer::Json(Exporter::new(out, extended)),
+                ExportFormat::Binary => Writer::Binary {
+                    encoder: Box::new(Encoder::new(
+                        out,
+                        HeaderMeta {
+                            fingerprint,
+                            created: unix_now(),
+                            history: None,
+                        },
+                    )),
+                    extended,
+                },
+            };
             let mut out = Export {
-                exporter: Exporter::new(BufWriter::new(out), extended),
+                writer,
                 reporter: Reporter::new(tx.clone()),
             };
             let outcome = source.produce(cancel, &mut out);
-            let Export { exporter, reporter } = out;
+            let Export { writer, reporter } = out;
             match outcome {
-                Outcome::Complete => match exporter.into_inner() {
-                    Ok(_) => Outcome::Complete,
-                    Err(e) => Outcome::Failed {
-                        path: reporter.report.current,
-                        message: output_error(&e),
-                    },
-                },
+                // Only complete data is finished; an aborted or failed
+                // export stays as far as it got.
+                Outcome::Complete => {
+                    let finished = match writer {
+                        Writer::Json(e) => e.into_inner().map(drop),
+                        Writer::Binary { encoder, .. } => encoder.finish().map(drop),
+                    };
+                    match finished {
+                        Ok(()) => Outcome::Complete,
+                        Err(e) => Outcome::Failed {
+                            path: reporter.report.current,
+                            message: output_error(&e),
+                        },
+                    }
+                }
                 other => other,
             }
         }
     };
     // As in Reporter::send: only a cancelled job has no receiver.
     let _ = tx.send(ScanMsg::Finished(outcome));
+}
+
+/// The current time in seconds since the epoch.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs()
 }
 
 /// A running scan, import or export.

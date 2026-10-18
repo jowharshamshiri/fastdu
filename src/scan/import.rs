@@ -558,6 +558,7 @@ impl<R: Read> Parser<'_, R> {
                 ino: info.ino,
                 dev: info.dev,
                 ext: info.ext,
+                stamp: None,
             };
             self.out.item(item).map_err(output_failure)?;
             self.out.progress(&self.path, self.last_error.as_deref());

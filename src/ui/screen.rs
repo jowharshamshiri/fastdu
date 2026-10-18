@@ -25,6 +25,7 @@ pub struct Style {
     pub bg: Color,
     pub bold: bool,
     pub reverse: bool,
+    pub dim: bool,
 }
 
 /// The semantic color roles of the interface.
@@ -47,6 +48,9 @@ pub enum Role {
     FlagSel,
     Graph,
     GraphSel,
+    /// Sizes that have not been checked yet.
+    Stale,
+    StaleSel,
 }
 
 impl Role {
@@ -61,6 +65,7 @@ impl Role {
             Role::Dir => Role::DirSel,
             Role::Flag => Role::FlagSel,
             Role::Graph => Role::GraphSel,
+            Role::Stale => Role::StaleSel,
             other => other,
         }
     }
@@ -72,7 +77,12 @@ const fn st(fg: Color, bg: Color, bold: bool, reverse: bool) -> Style {
         bg,
         bold,
         reverse,
+        dim: false,
     }
+}
+
+const fn dimmed(s: Style) -> Style {
+    Style { dim: true, ..s }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +110,8 @@ impl Theme {
                 | Role::DirSel
                 | Role::FlagSel
                 | Role::GraphSel => st(D, D, false, true),
+                Role::Stale => dimmed(st(D, D, false, false)),
+                Role::StaleSel => dimmed(st(D, D, false, true)),
             },
             ColorScheme::Dark => match role {
                 Role::Default => st(D, D, false, false),
@@ -117,6 +129,8 @@ impl Theme {
                 Role::FlagSel => st(Red, Green, false, false),
                 Role::Graph => st(Magenta, D, false, false),
                 Role::GraphSel => st(Magenta, Green, false, false),
+                Role::Stale => dimmed(st(D, D, false, false)),
+                Role::StaleSel => dimmed(st(White, Green, false, false)),
             },
         }
     }

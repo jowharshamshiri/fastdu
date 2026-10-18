@@ -18,6 +18,14 @@ impl App {
         if !self.no_confirm && !self.confirm(target)? {
             return Ok(());
         }
+        // The tree changes from here on.
+        if let Some(saver) = &mut self.saver
+            && let Err(message) = saver.finish_encoding(&self.tree)
+        {
+            self.saver = None;
+            self.browser.show_message(message);
+            return Ok(());
+        }
         let plan = DeletePlan::new(&self.tree, target);
         let mut job = DeleteJob::spawn(plan, self.ignore_all).map_err(|e| job_error(&e))?;
         self.session.reset_timers();
@@ -112,15 +120,32 @@ impl App {
     }
 
     /// Removes deleted nodes from the tree, keeping the listing in sync.
+    /// The directories they were in are read again, which records their
+    /// new state (and anything else that changed in them).
     fn apply_removals(&mut self, nodes: &[NodeId]) {
         let dir = self.browser.list.dir();
         let mut listed = false;
+        let mut parents = Vec::new();
         for &id in nodes {
-            listed |= self.tree[id].parent() == dir;
+            let parent = self.tree[id]
+                .parent()
+                .expect("the top level is not deleted");
+            listed |= Some(parent) == dir;
+            parents.push(self.tree.node_ref(parent));
             self.tree.remove_subtree(id);
         }
         if listed {
             self.browser.list.reload(&mut self.tree);
+        }
+        if let Some(saver) = &mut self.saver {
+            saver.changed();
+        }
+        if let Some(verifier) = &mut self.verifier {
+            for parent in parents {
+                if let Some(p) = self.tree.resolve(parent) {
+                    verifier.mark_changed(&mut self.tree, p);
+                }
+            }
         }
     }
 

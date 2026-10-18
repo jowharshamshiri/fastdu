@@ -4,30 +4,37 @@ use crate::model::{Attach, NewNode, NodeId, Tree};
 use crate::scan::{Cancel, Event, Item, Outcome, Output};
 
 /// Turns a depth-first item stream into tree nodes.
-///
-/// When replacing an existing directory (refresh), the new subtree is built
-/// detached under the original's parent and swapped in by [`finish`] only if
-/// the scan completed.
-///
-/// [`finish`]: TreeBuilder::finish
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TreeBuilder {
-    replacing: Option<NodeId>,
     root: Option<NodeId>,
     stack: Vec<NodeId>,
+    /// Whether the items are current (a scan) rather than remembered (a
+    /// cache).
+    verified: bool,
+}
+
+impl Default for TreeBuilder {
+    fn default() -> TreeBuilder {
+        TreeBuilder::new()
+    }
 }
 
 impl TreeBuilder {
-    /// Builds the root of an empty tree.
+    /// Builds the root of an empty tree from a scan or import.
     pub fn new() -> TreeBuilder {
-        TreeBuilder::default()
+        TreeBuilder {
+            root: None,
+            stack: Vec::new(),
+            verified: true,
+        }
     }
 
-    /// Builds a replacement for the directory `orig`.
-    pub fn replacing(orig: NodeId) -> TreeBuilder {
+    /// Builds the root of an empty tree from a cache: every directory is
+    /// unverified until it has been read again.
+    pub fn cached() -> TreeBuilder {
         TreeBuilder {
-            replacing: Some(orig),
-            ..TreeBuilder::default()
+            verified: false,
+            ..TreeBuilder::new()
         }
     }
 
@@ -46,31 +53,22 @@ impl TreeBuilder {
     }
 
     pub fn item(&mut self, tree: &mut Tree, item: Item) -> NodeId {
-        let (attach, name) = match (self.root, self.replacing) {
-            (None, None) => (Attach::Root, item.name),
-            // The replacement keeps the original's name; the scanned path may
-            // be spelled differently after resolving symlinks.
-            (None, Some(orig)) => (
-                Attach::Detached {
-                    under: tree[orig].parent(),
-                },
-                tree[orig].name().into(),
-            ),
-            (Some(_), _) => (
-                Attach::Child(*self.stack.last().expect("item after the root was closed")),
-                item.name,
-            ),
+        let attach = match self.root {
+            None => Attach::Root,
+            Some(_) => Attach::Child(*self.stack.last().expect("item after the root was closed")),
         };
         let id = tree.insert(
             attach,
             NewNode {
-                name,
+                name: item.name,
                 flags: item.flags,
                 size: item.size,
                 asize: item.asize,
                 ino: item.ino,
                 dev: item.dev,
                 ext: item.ext,
+                stamp: item.stamp,
+                verified: self.verified,
             },
         );
         if self.root.is_none() {
@@ -86,9 +84,8 @@ impl TreeBuilder {
         self.stack.pop().expect("leave without an open directory");
     }
 
-    /// Completes the build. On success returns the new root (which has taken
-    /// the original's place when replacing); otherwise removes whatever was
-    /// built and returns `None`.
+    /// Completes the build. On success returns the root; otherwise removes
+    /// whatever was built and returns `None`.
     pub fn finish(self, tree: &mut Tree, success: bool) -> Option<NodeId> {
         let root = self.root?;
         if !success {
@@ -99,9 +96,6 @@ impl TreeBuilder {
             self.stack.is_empty(),
             "scan completed with open directories"
         );
-        if let Some(orig) = self.replacing {
-            tree.commit_replacement(orig, root);
-        }
         Some(root)
     }
 }

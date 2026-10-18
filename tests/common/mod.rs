@@ -18,7 +18,10 @@ pub struct Tui {
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     parser: Arc<Mutex<vt100::Parser>>,
+    /// Everything the program wrote to the terminal.
+    output: Arc<Mutex<Vec<u8>>>,
     _master: Box<dyn portable_pty::MasterPty + Send>,
+    _cache: tempfile::TempDir,
 }
 
 impl Tui {
@@ -63,18 +66,26 @@ impl Tui {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        // Caches stay with the test, apart from the scanned directories.
+        let cache = tempfile::tempdir().expect("cache directory");
+        if !env.iter().any(|(k, _)| *k == "XDG_CACHE_HOME") {
+            cmd.env("XDG_CACHE_HOME", cache.path());
+        }
         let child = pty.slave.spawn_command(cmd).expect("spawn");
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().expect("reader");
         let writer = pty.master.take_writer().expect("writer");
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
+        let output = Arc::new(Mutex::new(Vec::new()));
         let p = Arc::clone(&parser);
+        let o = Arc::clone(&output);
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                o.lock().unwrap().extend_from_slice(&buf[..n]);
                 p.lock().unwrap().process(&buf[..n]);
             }
         });
@@ -82,7 +93,9 @@ impl Tui {
             child,
             writer,
             parser,
+            output,
             _master: pty.master,
+            _cache: cache,
         }
     }
 
@@ -113,6 +126,13 @@ impl Tui {
 
     pub fn alternate_screen(&self) -> bool {
         self.parser.lock().unwrap().screen().alternate_screen()
+    }
+
+    /// Whether `text` was ever written to the terminal in one piece (it
+    /// may have been overwritten since).
+    pub fn was_shown(&self, text: &str) -> bool {
+        let out = self.output.lock().unwrap();
+        out.windows(text.len()).any(|w| w == text.as_bytes())
     }
 
     /// Waits until the screen contains `text`.

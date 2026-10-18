@@ -5,12 +5,17 @@
 //! position, and park the results until the emitter asks for them. The
 //! emitter never waits for a task that nobody runs: if the task it needs has
 //! not been started, it reads that directory itself.
+//!
+//! Large directories are inspected in chunks that idle threads help with
+//! (see [`Scheduler::inspect_shared`]); helping takes precedence over
+//! starting new directories.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::dir::{Ctx, RawListing, Task, list_task};
+use super::dir::{CHUNK, Ctx, Inspection, RawListing, Task, list_task};
 use crate::scan::Item;
 
 /// Identifies a task within one scan.
@@ -40,6 +45,41 @@ enum Slot {
     Done(Listing),
 }
 
+/// A large directory being inspected by several threads.
+struct Shared {
+    job: Inspection,
+    chunks: usize,
+    /// The next chunk to hand out.
+    next: AtomicUsize,
+    results: Mutex<Vec<(usize, (Item, bool))>>,
+    finished: AtomicUsize,
+}
+
+impl Shared {
+    /// Takes and inspects one chunk; returns whether there was one.
+    fn work_one(&self, ctx: &Ctx) -> bool {
+        let chunk = self.next.fetch_add(1, Ordering::Relaxed);
+        if chunk >= self.chunks {
+            return false;
+        }
+        let start = chunk * CHUNK;
+        let end = (start + CHUNK).min(self.job.order.len());
+        let mut out = Vec::with_capacity(end - start);
+        self.job
+            .inspect_range(start..end, ctx, &mut |i, r| out.push((i, r)));
+        self.results
+            .lock()
+            .expect("inspection results poisoned")
+            .extend(out);
+        self.finished.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn has_chunks(&self) -> bool {
+        self.next.load(Ordering::Relaxed) < self.chunks
+    }
+}
+
 #[derive(Default)]
 struct State {
     slots: HashMap<TaskId, Slot>,
@@ -49,6 +89,10 @@ struct State {
     next_id: TaskId,
     /// Entries in `Done` listings.
     buffered: usize,
+    /// Large directories with chunks left to inspect.
+    shared: Vec<Arc<Shared>>,
+    /// Threads waiting on the condition variable.
+    waiting: usize,
     shutdown: bool,
 }
 
@@ -96,6 +140,18 @@ impl State {
             .iter()
             .any(|id| matches!(self.slots.get(id), Some(Slot::Queued(_))))
     }
+
+    /// A large directory that still has chunks to hand out.
+    fn shared_work(&mut self) -> Option<Arc<Shared>> {
+        self.shared.retain(|s| s.has_chunks());
+        self.shared.first().cloned()
+    }
+}
+
+/// What a worker does next.
+enum Work {
+    Help(Arc<Shared>),
+    Read(TaskId, Task),
 }
 
 pub(super) struct Scheduler {
@@ -117,10 +173,43 @@ impl Scheduler {
         self.state.lock().expect("scheduler state poisoned")
     }
 
+    /// Wakes waiting threads after the state changed. Waking costs a system
+    /// call, so it is skipped when nobody waits.
+    fn notify(&self, st: MutexGuard<'_, State>) {
+        let waiting = st.waiting > 0;
+        drop(st);
+        if waiting {
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait<'a>(&self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        st.waiting += 1;
+        let mut st = self.changed.wait(st).expect("scheduler state poisoned");
+        st.waiting -= 1;
+        st
+    }
+
+    fn wait_timeout<'a>(
+        &self,
+        mut st: MutexGuard<'a, State>,
+        d: Duration,
+    ) -> MutexGuard<'a, State> {
+        st.waiting += 1;
+        let mut st = self
+            .changed
+            .wait_timeout(st, d)
+            .expect("scheduler state poisoned")
+            .0;
+        st.waiting -= 1;
+        st
+    }
+
     /// Registers a listing the emitter read itself.
     pub fn register(&self, raw: RawListing) -> Listing {
-        let listing = self.lock().register(raw);
-        self.changed.notify_all();
+        let mut st = self.lock();
+        let listing = st.register(raw);
+        self.notify(st);
         listing
     }
 
@@ -137,8 +226,7 @@ impl Scheduler {
                         unreachable!()
                     };
                     st.buffered -= listing.entries.len();
-                    drop(st);
-                    self.changed.notify_all();
+                    self.notify(st);
                     return listing;
                 }
                 slot @ Slot::Queued(_) => {
@@ -146,12 +234,11 @@ impl Scheduler {
                         unreachable!()
                     };
                     drop(st);
-                    let raw = list_task(task, &self.ctx);
+                    let raw = list_task(task, &self.ctx, self);
                     let mut st = self.lock();
                     st.slots.remove(&id);
                     let listing = st.register(raw);
-                    drop(st);
-                    self.changed.notify_all();
+                    self.notify(st);
                     return listing;
                 }
                 Slot::Running => {
@@ -162,51 +249,96 @@ impl Scheduler {
                         st = self.lock();
                         continue;
                     }
-                    st = self.changed.wait(st).expect("scheduler state poisoned");
+                    st = self.wait(st);
                 }
             }
         }
+    }
+
+    /// Inspects a large directory with the help of idle threads; the
+    /// results are in the directory's own order, so the output does not
+    /// depend on who inspected what.
+    pub fn inspect_shared(&self, job: Inspection, ctx: &Ctx) -> Vec<Option<(Item, bool)>> {
+        let len = job.raw.len();
+        let shared = Arc::new(Shared {
+            chunks: job.order.len().div_ceil(CHUNK),
+            job,
+            next: AtomicUsize::new(0),
+            results: Mutex::new(Vec::with_capacity(len)),
+            finished: AtomicUsize::new(0),
+        });
+        let mut st = self.lock();
+        st.shared.push(Arc::clone(&shared));
+        self.notify(st);
+        while shared.work_one(ctx) {}
+        let mut st = self.lock();
+        while shared.finished.load(Ordering::Acquire) < shared.chunks {
+            st = self.wait(st);
+        }
+        drop(st);
+        let mut out: Vec<Option<(Item, bool)>> =
+            std::iter::repeat_with(|| None).take(len).collect();
+        for (i, r) in shared
+            .results
+            .lock()
+            .expect("inspection results poisoned")
+            .drain(..)
+        {
+            out[i] = Some(r);
+        }
+        out
     }
 
     /// The loop of a worker thread; returns after [`Scheduler::shutdown`].
     pub fn work(&self) {
         loop {
             let mut st = self.lock();
-            let (id, task) = loop {
+            let work = loop {
                 if st.shutdown {
                     return;
                 }
+                if let Some(shared) = st.shared_work() {
+                    break Work::Help(shared);
+                }
                 let room = st.buffered < MAX_BUFFERED_ENTRIES;
                 if room && self.ctx.may_open_dir() {
-                    if let Some(next) = st.pop_queued() {
-                        break next;
+                    if let Some((id, task)) = st.pop_queued() {
+                        break Work::Read(id, task);
                     }
-                    st = self.changed.wait(st).expect("scheduler state poisoned");
+                    st = self.wait(st);
                 } else if room && st.has_queued() {
                     // Held back only by the descriptor budget.
-                    st = self
-                        .changed
-                        .wait_timeout(st, BUDGET_RECHECK)
-                        .expect("scheduler state poisoned")
-                        .0;
+                    st = self.wait_timeout(st, BUDGET_RECHECK);
                 } else {
-                    st = self.changed.wait(st).expect("scheduler state poisoned");
+                    st = self.wait(st);
                 }
             };
             drop(st);
-            let raw = list_task(task, &self.ctx);
-            let mut st = self.lock();
-            let listing = st.register(raw);
-            st.buffered += listing.entries.len();
-            st.slots.insert(id, Slot::Done(listing));
-            drop(st);
-            self.changed.notify_all();
+            match work {
+                Work::Help(shared) => {
+                    shared.work_one(&self.ctx);
+                    // The owner of the directory may be waiting for this
+                    // chunk.
+                    let st = self.lock();
+                    self.notify(st);
+                }
+                Work::Read(id, task) => {
+                    let raw = list_task(task, &self.ctx, self);
+                    let mut st = self.lock();
+                    let listing = st.register(raw);
+                    st.buffered += listing.entries.len();
+                    st.slots.insert(id, Slot::Done(listing));
+                    self.notify(st);
+                }
+            }
         }
     }
 
     /// Stops all workers once they finish their current directory.
     pub fn shutdown(&self) {
-        self.lock().shutdown = true;
+        let mut st = self.lock();
+        st.shutdown = true;
+        drop(st);
         self.changed.notify_all();
     }
 }

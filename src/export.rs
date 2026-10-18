@@ -155,13 +155,10 @@ mod tests {
 
     fn item(name: &[u8], flags: Flags) -> Item {
         Item {
-            name: name.into(),
             flags,
-            size: 0,
-            asize: 0,
             ino: 1,
             dev: 5,
-            ext: None,
+            ..Item::blank(name.into())
         }
     }
 

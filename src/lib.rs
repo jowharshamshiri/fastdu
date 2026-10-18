@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod build;
+pub mod cache;
 pub mod cli;
 pub mod delete;
 pub mod errors;
@@ -12,3 +13,5 @@ pub mod model;
 pub mod scan;
 pub mod sys;
 pub mod ui;
+pub mod verify;
+pub mod watch;

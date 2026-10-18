@@ -1,4 +1,4 @@
-//! Scanning, exporting, importing, refreshing and deleting real directory
+//! Scanning, exporting, importing, verifying and deleting real directory
 //! trees through the library API.
 //!
 //! Scans use two threads (the machines running these tests are shared);
@@ -6,17 +6,19 @@
 
 use std::ffi::{CString, OsStr};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
+use std::time::Duration;
 
 use fastdu::build::{self, TreeBuilder};
 use fastdu::delete::{self, Decision, DeletePlan, DeleteReport};
 use fastdu::export::Exporter;
 use fastdu::model::{Flags, NodeId, Tree};
 use fastdu::scan::{self, Cancel, Item, Outcome, Output, ScanOptions};
+use fastdu::verify::{Focus, Verifier};
 
 fn threads(n: usize) -> ScanOptions {
     ScanOptions {
@@ -44,6 +46,11 @@ fn find(tree: &Tree, path: &str) -> NodeId {
             .unwrap_or_else(|| panic!("{path}: no {part}"));
     }
     id
+}
+
+/// The flags a scan determined (without the tree's own bookkeeping).
+fn flags(t: &Tree, id: NodeId) -> Flags {
+    t[id].flags() & Flags::ITEM
 }
 
 fn disk(path: &Path) -> u64 {
@@ -79,7 +86,7 @@ fn sizes_match_the_filesystem() {
     let data = find(&t, "sub/data");
     assert_eq!(t[data].size(), disk(&p.join("sub/data")));
     assert_eq!(t[data].asize(), 100_000);
-    assert_eq!(t[data].flags(), Flags::FILE);
+    assert_eq!(flags(&t, data), Flags::FILE);
 
     let sp = find(&t, "sparse");
     assert_eq!(t[sp].asize(), 50 * 1024 * 1024);
@@ -143,7 +150,7 @@ fn symlinks_are_only_followed_to_files_with_follow_symlinks() {
 
     let t = scan_tree(p, &two_threads());
     let l = find(&t, "to_file");
-    assert_eq!(t[l].flags(), Flags::NONE);
+    assert_eq!(flags(&t, l), Flags::NONE);
     assert_eq!(t[l].asize(), apparent(&p.join("to_file")));
 
     let opts = ScanOptions {
@@ -152,13 +159,13 @@ fn symlinks_are_only_followed_to_files_with_follow_symlinks() {
     };
     let t = scan_tree(p, &opts);
     let l = find(&t, "to_file");
-    assert_eq!(t[l].flags(), Flags::FILE);
+    assert_eq!(flags(&t, l), Flags::FILE);
     assert_eq!(t[l].asize(), 20_000);
     assert_eq!(t[l].ino(), fs::metadata(p.join("target")).unwrap().ino());
     // Directories and dangling links stay symlinks.
-    assert_eq!(t[find(&t, "to_dir")].flags(), Flags::NONE);
+    assert_eq!(flags(&t, find(&t, "to_dir")), Flags::NONE);
     assert!(!t[find(&t, "to_dir")].has_children());
-    assert_eq!(t[find(&t, "dangling")].flags(), Flags::NONE);
+    assert_eq!(flags(&t, find(&t, "dangling")), Flags::NONE);
 }
 
 #[test]
@@ -175,10 +182,10 @@ fn exclude_patterns_skip_items_and_their_contents() {
     opts.excludes.add(b"*.log");
     let t = scan_tree(p, &opts);
     let nm = find(&t, "keep/node_modules");
-    assert_eq!(t[nm].flags(), Flags::EXL);
+    assert_eq!(flags(&t, nm), Flags::EXL);
     assert_eq!((t[nm].size(), t[nm].asize()), (0, 0));
     assert!(!t[nm].has_children());
-    assert_eq!(t[find(&t, "keep/a.log")].flags(), Flags::EXL);
+    assert_eq!(flags(&t, find(&t, "keep/a.log")), Flags::EXL);
     let keep = find(&t, "keep");
     assert_eq!(
         t[keep].size(),
@@ -207,11 +214,11 @@ fn cache_directories_are_excluded_only_with_a_valid_tag() {
     };
     let t = scan_tree(p, &opts);
     let cache = find(&t, "cache");
-    assert_eq!(t[cache].flags(), Flags::DIR | Flags::EXL);
+    assert_eq!(flags(&t, cache), Flags::DIR | Flags::EXL);
     assert_eq!(t[cache].size(), 0);
     assert!(!t[cache].has_children());
     let fake = find(&t, "fake");
-    assert_eq!(t[fake].flags(), Flags::DIR);
+    assert_eq!(flags(&t, fake), Flags::DIR);
     assert_eq!(t.children(fake).count(), 1);
 
     // Without the option the tag means nothing.
@@ -430,6 +437,24 @@ fn output_does_not_depend_on_the_number_of_threads() {
     for n in [2, 4] {
         assert_eq!(body(&single), body(&with(n)), "{n} threads");
     }
+}
+
+#[test]
+fn large_directories_inspected_by_several_threads_keep_their_order() {
+    let d = tempfile::tempdir().unwrap();
+    let big = d.path().join("big");
+    fs::create_dir(&big).unwrap();
+    for i in 0..30_000 {
+        fs::write(big.join(format!("f{i}")), vec![b'x'; i % 7000]).unwrap();
+    }
+    for i in 0..50 {
+        fs::create_dir(big.join(format!("dir{i}"))).unwrap();
+        fs::write(big.join(format!("dir{i}/inner")), b"i").unwrap();
+    }
+    let single = export(d.path(), &threads(1));
+    assert_eq!(body(&single), body(&export(d.path(), &threads(4))));
+    let t = scan_tree(d.path(), &threads(4));
+    assert_eq!(t[find(&t, "big")].items(), 30_000 + 100);
 }
 
 /// Cancels after a number of items.
@@ -653,48 +678,145 @@ fn trees_deeper_than_path_max_are_scanned_and_deleted() {
     assert_eq!(t[root].items(), 0);
 }
 
-#[test]
-fn refresh_replaces_a_directory_with_consistent_totals() {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path();
-    fs::create_dir_all(p.join("a/sub")).unwrap();
-    fs::create_dir_all(p.join("b")).unwrap();
-    fs::write(p.join("a/sub/old"), vec![0u8; 40_000]).unwrap();
-    fs::write(p.join("b/shared"), vec![0u8; 70_000]).unwrap();
-    fs::hard_link(p.join("b/shared"), p.join("a/shared")).unwrap();
-    let mut t = scan_tree(p, &two_threads());
-
-    fs::remove_file(p.join("a/sub/old")).unwrap();
-    fs::write(p.join("a/new"), vec![0u8; 90_000]).unwrap();
-
-    let a = find(&t, "a");
-    struct Refresh<'a> {
-        tree: &'a mut Tree,
-        builder: TreeBuilder,
-    }
-    impl Output for Refresh<'_> {
+/// The tree as a later run loads it from a cache: every directory is a
+/// claim until it is read again.
+fn as_cached(scanned: &Tree) -> Tree {
+    let data = fastdu::cache::format::encode_tree(
+        scanned,
+        scanned.root().unwrap(),
+        Vec::new(),
+        fastdu::cache::format::HeaderMeta {
+            fingerprint: 0,
+            created: 0,
+            history: None,
+        },
+    )
+    .unwrap();
+    struct Into<'a>(&'a mut Tree, &'a mut TreeBuilder);
+    impl Output for Into<'_> {
         fn item(&mut self, item: Item) -> io::Result<()> {
-            self.builder.item(self.tree, item);
+            self.1.item(self.0, item);
             Ok(())
         }
         fn leave(&mut self) -> io::Result<()> {
-            self.builder.leave();
+            self.1.leave();
             Ok(())
         }
         fn progress(&mut self, _: &[u8], _: Option<&[u8]>) {}
         fn flush(&mut self, _: &[u8], _: Option<&[u8]>) {}
     }
-    let mut out = Refresh {
-        tree: &mut t,
-        builder: TreeBuilder::replacing(a),
-    };
-    let outcome = scan::scan(&p.join("a"), &two_threads(), &Cancel::new(), &mut out);
+    let mut t = Tree::new(scanned.is_extended());
+    let mut builder = TreeBuilder::cached();
+    let outcome = fastdu::cache::format::import(
+        &data[..],
+        b"-",
+        &Cancel::new(),
+        &mut Into(&mut t, &mut builder),
+    );
     assert_eq!(outcome, Outcome::Complete);
-    let Refresh { builder, .. } = out;
-    let new_a = builder.finish(&mut t, true).unwrap();
-    assert!(!t.contains(a));
-    assert_eq!(t[new_a].name(), b"a");
+    builder.finish(&mut t, true).unwrap();
+    t
+}
 
-    let fresh = scan_tree(p, &two_threads());
+/// Runs verification until everything is current, looking at `focus`.
+fn verify_all(t: &mut Tree, v: &mut Verifier, focus: NodeId) {
+    loop {
+        v.pump(t, || Focus {
+            dir: focus,
+            visible: Vec::new(),
+        });
+        if Verifier::pending(t) == 0 && !v.reading() {
+            return;
+        }
+        v.wait(Duration::from_secs(5));
+        let c = v.collect(t);
+        assert!(c.root_lost.is_none(), "{:?}", c.root_lost);
+    }
+}
+
+#[test]
+fn checking_a_subtree_again_finds_changes_with_consistent_totals() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    fs::create_dir_all(p.join("a/sub/deeper")).unwrap();
+    fs::create_dir_all(p.join("b")).unwrap();
+    fs::write(p.join("a/sub/old"), vec![0u8; 40_000]).unwrap();
+    fs::write(p.join("b/shared"), vec![0u8; 70_000]).unwrap();
+    fs::hard_link(p.join("b/shared"), p.join("a/shared")).unwrap();
+    let mut t = scan_tree(p, &two_threads());
+    let mut v = Verifier::start(&t, &two_threads(), false).unwrap();
+
+    fs::remove_file(p.join("a/sub/old")).unwrap();
+    fs::remove_dir(p.join("a/sub/deeper")).unwrap();
+    fs::write(p.join("a/new"), vec![0u8; 90_000]).unwrap();
+    fs::write(p.join("b/unseen"), vec![0u8; 5_000]).unwrap();
+
+    let a = find(&t, "a");
+    v.mark_subtree(&mut t, a);
+    assert_eq!(Verifier::pending(&t), 3);
+    assert!(!t.is_current(a) && t.is_current(find(&t, "b")));
+    verify_all(&mut t, &mut v, a);
+    assert!(t.is_current(t.root().unwrap()));
+
+    // Everything below `a` is current again; `b` was not asked for.
+    let mut fresh = scan_tree(p, &two_threads());
+    let unseen = find(&fresh, "b/unseen");
+    fresh.remove_subtree(unseen);
     assert_eq!(describe(&t), describe(&fresh));
+}
+
+#[test]
+fn a_cached_tree_is_brought_up_to_date() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for dir in ["keep/x", "gone/y", "grows"] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+    }
+    fs::write(p.join("grows/log"), vec![0u8; 1000]).unwrap();
+    fs::write(p.join("keep/x/f"), vec![0u8; 3000]).unwrap();
+    let mut t = as_cached(&scan_tree(p, &two_threads()));
+    let root = t.root().unwrap();
+
+    fs::remove_dir_all(p.join("gone")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(p.join("grows/log"))
+        .unwrap()
+        .write_all(&vec![1u8; 200_000])
+        .unwrap();
+    fs::create_dir(p.join("keep/x/new")).unwrap();
+    fs::write(p.join("keep/x/new/inside"), vec![0u8; 10_000]).unwrap();
+
+    // Every directory is a claim until it is read.
+    assert_eq!(Verifier::pending(&t), 6);
+    let mut v = Verifier::start(&t, &two_threads(), true).unwrap();
+    let keep = find(&t, "keep");
+    verify_all(&mut t, &mut v, keep);
+    assert!(t.is_current(root));
+    assert_eq!(describe(&t), describe(&scan_tree(p, &two_threads())));
+}
+
+#[test]
+fn a_complete_history_of_changes_makes_unreported_directories_current() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for dir in ["quiet/a", "quiet/b", "busy"] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+    }
+    let mut t = as_cached(&scan_tree(p, &two_threads()));
+    let root = t.root().unwrap();
+    assert_eq!(Verifier::pending(&t), 5);
+
+    let mut v = Verifier::start(&t, &two_threads(), false).unwrap();
+    v.track_reports();
+    // The history reports a change in `busy` only.
+    fs::write(p.join("busy/new"), b"n").unwrap();
+    let busy = find(&t, "busy");
+    v.mark_changed(&mut t, busy);
+    v.trust_unreported(&mut t);
+    assert_eq!(Verifier::pending(&t), 1);
+    assert!(!t.is_current(busy));
+    assert!(t.is_current(find(&t, "quiet")) && t.is_current(find(&t, "quiet/a")));
+    verify_all(&mut t, &mut v, root);
+    assert_eq!(describe(&t), describe(&scan_tree(p, &two_threads())));
 }

@@ -8,20 +8,21 @@
 mod dir;
 mod sched;
 
+pub use dir::{DirRead, DirReader};
+
 use std::ffi::CString;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
-use dir::{Ctx, DirFd, apply_stat, dev_of, is_dir_mode, list_entries};
+use dir::{Ctx, DirFd, apply_meta, list_entries, root_dir};
 use sched::{ListedEntry, Scheduler};
 
 use super::{Cancel, Item, Outcome, Output, ScanOptions, output_error};
 use crate::errors::strerror;
 use crate::model::Flags;
-use crate::sys;
+use crate::sys::{self, Kind, RawEntry};
 
 enum Stop {
     Aborted,
@@ -73,43 +74,33 @@ impl Emitter<'_> {
         self.path = real.as_os_str().as_bytes().to_vec();
         let cpath = CString::new(self.path.clone()).expect("path contains no NUL");
         let dir = sys::open_dir(&cpath).map_err(|e| fatal("Error changing directory", &e))?;
-        let st = sys::fstat(dir.as_fd())
+        let meta = sys::fstat(dir.as_fd())
             .map_err(|e| fatal("Error obtaining directory information", &e))?;
-        if !is_dir_mode(&st) {
+        if meta.kind != Kind::Dir {
             return Err(Stop::Failed("Not a directory".to_owned()));
         }
-        let names =
-            sys::read_names(dir.as_fd()).map_err(|e| fatal("Error reading directory", &e))?;
+        let listed =
+            sys::list_dir(dir.as_fd()).map_err(|e| fatal("Error reading directory", &e))?;
 
-        let open_dirs = Arc::new(AtomicUsize::new(0));
-        let ctx = Arc::new(Ctx {
-            opts: opts.clone(),
-            root_dev: dev_of(&st),
-            cancel: self.cancel.clone(),
-            open_dirs: Arc::clone(&open_dirs),
-            dir_budget: dir_budget(opts.threads.get()),
-        });
-        let mut root = Item {
-            name: self.path.clone().into(),
-            flags: Flags::NONE,
-            size: 0,
-            asize: 0,
-            ino: 0,
-            dev: 0,
-            ext: None,
-        };
-        if names.incomplete {
+        let ctx = Arc::new(Ctx::new(
+            opts.clone(),
+            meta.dev,
+            self.cancel.clone(),
+            dir_budget(opts.threads.get()),
+        ));
+        let mut root = Item::blank(self.path.clone().into());
+        if listed.incomplete {
             root.flags.insert(Flags::ERR);
         }
-        apply_stat(&mut root, &st, &ctx);
-        let root_dir = Arc::new(DirFd::new(dir, &open_dirs));
+        apply_meta(&mut root, &meta, &ctx);
+        let root_dir = root_dir(dir, &ctx);
 
         let sched = Scheduler::new(Arc::clone(&ctx));
         std::thread::scope(|scope| {
             for _ in 1..opts.threads.get() {
                 scope.spawn(|| sched.work());
             }
-            let result = self.emit(&sched, &ctx, root, root_dir, names.names);
+            let result = self.emit(&sched, &ctx, root, root_dir, listed.entries);
             sched.shutdown();
             result
         })
@@ -136,10 +127,10 @@ impl Emitter<'_> {
         ctx: &Ctx,
         root: Item,
         root_dir: Arc<DirFd>,
-        names: Vec<CString>,
+        entries: Vec<RawEntry>,
     ) -> Result<(), Stop> {
         self.deliver(root)?;
-        let raw = list_entries(&root_dir, &self.path, names, ctx);
+        let raw = list_entries(&root_dir, &self.path, entries, ctx, sched);
         drop(root_dir);
         let listing = sched.register(raw);
         let mut stack = vec![Frame {

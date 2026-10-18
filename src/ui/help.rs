@@ -21,12 +21,12 @@ const KEYS: [(&str, &str); 19] = [
     ("m", "Toggle display of latest mtime (-e flag)"),
     ("e", "Show/hide hidden or excluded files"),
     ("i", "Show information about selected item"),
-    ("r", "Recalculate the current directory"),
+    ("r", "Check the current directory again"),
     ("b", "Spawn shell in current directory"),
     ("q", "Quit"),
 ];
 
-const FLAGS: [(&str, &str); 9] = [
+const FLAGS: [(&str, &str); 10] = [
     ("!", "An error occurred while reading this directory"),
     (".", "An error occurred while reading a subdirectory"),
     ("<", "File or directory is excluded from the statistics"),
@@ -36,6 +36,7 @@ const FLAGS: [(&str, &str); 9] = [
     ("^", "Excluded Linux pseudo-filesystem"),
     ("H", "Same file was already counted (hard link)"),
     ("F", "Excluded firmlink"),
+    ("~", "Not checked yet: the size may be out of date"),
 ];
 
 const KEY_LINES: usize = 10;
@@ -112,9 +113,9 @@ impl Help {
             }
             2 => {
                 s.bold(true);
-                s.waddstr(2, 3, "X  [size] [graph] [file or directory]");
+                s.waddstr(2, 3, "X~ [size] [graph] [file or directory]");
                 s.bold(false);
-                s.waddstr(3, 4, "The X is only present in the following cases:");
+                s.waddstr(3, 4, "X and ~ are only present in the following cases:");
                 for (i, (flag, desc)) in FLAGS.iter().skip(self.start).take(FLAG_LINES).enumerate()
                 {
                     let line = 5 + i as i32;

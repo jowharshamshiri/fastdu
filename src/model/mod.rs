@@ -2,7 +2,7 @@
 
 mod tree;
 
-pub use tree::{Attach, Children, NewNode, Node, NodeId, Tree};
+pub use tree::{Attach, Children, NewNode, Node, NodeId, NodeRef, Tree};
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
@@ -32,9 +32,28 @@ impl Flags {
     pub const KERNFS: Flags = Flags(0x100);
     /// Excluded because it is a macOS firmlink.
     pub const FRMLNK: Flags = Flags(0x200);
+    /// A directory whose entries were read (or confirmed) during this
+    /// session, as opposed to taken from a cache.
+    pub const VERIFIED: Flags = Flags(0x400);
 
     /// Flags that mean the item was not descended into or counted.
     pub const EXCLUDED_ANY: Flags = Flags(0x008 | 0x010 | 0x100 | 0x200);
+
+    /// Flags that describe an item as scanned; the others (SERR, SELECTED,
+    /// VERIFIED) are maintained by the tree and the interface.
+    pub const ITEM: Flags = Flags(0x001 | 0x002 | 0x004 | 0x008 | 0x010 | 0x040 | 0x100 | 0x200);
+
+    /// Flags from their bit representation.
+    pub const fn from_bits(bits: u16) -> Flags {
+        Flags(bits)
+    }
+
+    /// Whether these are the flags of a directory whose contents are part
+    /// of the tree (not excluded); unreadable directories are, since
+    /// reading them may succeed another time.
+    pub const fn is_walkable_dir(self) -> bool {
+        self.contains(Flags::DIR) && !self.intersects(Flags::EXCLUDED_ANY)
+    }
 
     pub const fn contains(self, other: Flags) -> bool {
         self.0 & other.0 == other.0
@@ -87,7 +106,7 @@ impl BitAnd for Flags {
 
 impl std::fmt::Debug for Flags {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const NAMES: [(Flags, &str); 10] = [
+        const NAMES: [(Flags, &str); 11] = [
             (Flags::DIR, "DIR"),
             (Flags::FILE, "FILE"),
             (Flags::ERR, "ERR"),
@@ -98,6 +117,7 @@ impl std::fmt::Debug for Flags {
             (Flags::SELECTED, "SELECTED"),
             (Flags::KERNFS, "KERNFS"),
             (Flags::FRMLNK, "FRMLNK"),
+            (Flags::VERIFIED, "VERIFIED"),
         ];
         let names: Vec<&str> = NAMES
             .iter()
@@ -115,6 +135,17 @@ pub struct Ext {
     pub uid: u32,
     pub gid: u32,
     pub mode: u16,
+}
+
+/// Modification and change time of a directory. Creating, removing or
+/// renaming an entry changes both, so an unchanged stamp means an unchanged
+/// list of entries (file contents changing does not touch it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct Stamp {
+    pub mtime: i64,
+    pub mtime_nsec: u32,
+    pub ctime: i64,
+    pub ctime_nsec: u32,
 }
 
 /// Largest size any counter may hold; sizes saturate here (8 EiB minus one byte).

@@ -60,7 +60,22 @@ pub enum Output {
     /// Open the interactive browser.
     Browse,
     /// Write the scan to a file instead of browsing.
-    Export(FileArg),
+    Export { file: FileArg, format: ExportFormat },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Binary,
+}
+
+/// Where the scan cache lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheChoice {
+    /// The user's cache directory (`$XDG_CACHE_HOME` or `~/.cache`).
+    Default,
+    Dir(PathBuf),
+    Off,
 }
 
 /// Feedback shown while scanning or importing.
@@ -102,6 +117,7 @@ pub struct Config {
     pub extended: bool,
     pub color: ColorScheme,
     pub scan: ScanOptions,
+    pub cache: CacheChoice,
 }
 
 #[derive(Debug)]
@@ -120,6 +136,7 @@ enum Opt {
     Extended,
     ReadOnly,
     Export,
+    ExportBinary,
     Import,
     Ui0,
     Ui1,
@@ -135,6 +152,8 @@ enum Opt {
     ConfirmQuit,
     Color,
     Threads,
+    NoCache,
+    CacheDir,
 }
 
 /// (option, takes an argument, names)
@@ -146,6 +165,7 @@ const OPTIONS: &[(Opt, bool, &[&str])] = &[
     (Opt::Extended, false, &["-e"]),
     (Opt::ReadOnly, false, &["-r"]),
     (Opt::Export, true, &["-o"]),
+    (Opt::ExportBinary, true, &["-O"]),
     (Opt::Import, true, &["-f"]),
     (Opt::Ui0, false, &["-0"]),
     (Opt::Ui1, false, &["-1"]),
@@ -161,6 +181,8 @@ const OPTIONS: &[(Opt, bool, &[&str])] = &[
     (Opt::ConfirmQuit, false, &["--confirm-quit"]),
     (Opt::Color, true, &["--color"]),
     (Opt::Threads, true, &["-t", "--threads"]),
+    (Opt::NoCache, false, &["--no-cache"]),
+    (Opt::CacheDir, true, &["--cache-dir"]),
 ];
 
 fn find_option(name: &[u8]) -> Option<(Opt, bool)> {
@@ -262,7 +284,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         cluster: Vec::new(),
     };
     let mut dir: Option<PathBuf> = None;
-    let mut export: Option<FileArg> = None;
+    let mut export: Option<(FileArg, ExportFormat)> = None;
+    let mut cache = CacheChoice::Default;
     let mut import: Option<FileArg> = None;
     let mut ui: Option<ScanUi> = None;
     let mut update_delay = Duration::from_millis(100);
@@ -295,7 +318,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 }
             }
             Opt::Si => si = true,
-            Opt::Export => export = Some(FileArg::from_arg(value())),
+            Opt::Export | Opt::ExportBinary => {
+                let format = if opt == Opt::Export {
+                    ExportFormat::Json
+                } else {
+                    ExportFormat::Binary
+                };
+                if export.as_ref().is_some_and(|(_, f)| *f != format) {
+                    return Err("Options -o and -O cannot be combined".to_owned());
+                }
+                export = Some((FileArg::from_arg(value()), format));
+            }
+            Opt::NoCache => cache = CacheChoice::Off,
+            Opt::CacheDir => cache = CacheChoice::Dir(PathBuf::from(value())),
             Opt::Import => import = Some(FileArg::from_arg(value())),
             Opt::Ui0 => ui = Some(ScanUi::None),
             Opt::Ui1 => ui = Some(ScanUi::Line),
@@ -354,8 +389,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     }
 
     let scan_ui = ui.unwrap_or(match &export {
-        Some(FileArg::Stdio) => ScanUi::None,
-        Some(FileArg::Path(_)) => ScanUi::Line,
+        Some((FileArg::Stdio, _)) => ScanUi::None,
+        Some((FileArg::Path(_), _)) => ScanUi::Line,
         None => ScanUi::Full,
     });
     let input = match import {
@@ -363,7 +398,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         None => Input::Scan(dir.unwrap_or_else(|| PathBuf::from("."))),
     };
     let output = match export {
-        Some(file) => Output::Export(file),
+        Some((file, format)) => Output::Export { file, format },
         None => Output::Browse,
     };
     Ok(Command::Run(Box::new(Config {
@@ -377,6 +412,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         extended,
         color,
         scan,
+        cache,
     })))
 }
 
@@ -391,6 +427,7 @@ pub fn help_text() -> String {
     line("-e", "Enable extended information");
     line("-r", "Read only");
     line("-o FILE", "Export scanned directory to FILE");
+    line("-O FILE", "Export in the faster, compact binary format");
     line("-f FILE", "Import scanned directory from FILE");
     line("-0,-1,-2", "UI to use when scanning (0=none,2=full-screen)");
     line("--si", "Use base 10 (SI) prefixes instead of base 2");
@@ -420,6 +457,8 @@ pub fn help_text() -> String {
     if cfg!(target_os = "macos") {
         line("--exclude-firmlinks", "Exclude firmlinks on macOS");
     }
+    line("--no-cache", "Do not read or write the scan cache");
+    line("--cache-dir DIR", "Keep the scan cache in DIR");
     line("--confirm-quit", "Confirm quitting");
     line("--color SCHEME", "Set color scheme (off/dark)");
     s
@@ -452,14 +491,26 @@ mod tests {
         let c = run(&["-1xo-", "/data"]).unwrap();
         assert_eq!(c.scan_ui, ScanUi::Line);
         assert!(c.scan.same_fs);
-        assert_eq!(c.output, Output::Export(FileArg::Stdio));
+        assert_eq!(
+            c.output,
+            Output::Export {
+                file: FileArg::Stdio,
+                format: ExportFormat::Json
+            }
+        );
         assert_eq!(c.input, Input::Scan(PathBuf::from("/data")));
     }
 
     #[test]
     fn attached_and_separate_option_arguments() {
         let c = run(&["-ofile.json", "-f", "in.json"]).unwrap();
-        assert_eq!(c.output, Output::Export(FileArg::Path("file.json".into())));
+        assert_eq!(
+            c.output,
+            Output::Export {
+                file: FileArg::Path("file.json".into()),
+                format: ExportFormat::Json
+            }
+        );
         assert_eq!(c.input, Input::Import(FileArg::Path("in.json".into())));
     }
 
@@ -493,6 +544,29 @@ mod tests {
     fn double_dash_ends_options() {
         let c = run(&["--", "-weird-dir"]).unwrap();
         assert_eq!(c.input, Input::Scan(PathBuf::from("-weird-dir")));
+    }
+
+    #[test]
+    fn binary_export_and_cache_options() {
+        let c = run(&["-O", "out.bin"]).unwrap();
+        assert_eq!(
+            c.output,
+            Output::Export {
+                file: FileArg::Path("out.bin".into()),
+                format: ExportFormat::Binary
+            }
+        );
+        assert_eq!(c.scan_ui, ScanUi::Line);
+        assert_eq!(
+            run(&["-o", "a", "-O", "b"]).unwrap_err(),
+            "Options -o and -O cannot be combined"
+        );
+        assert_eq!(run(&[]).unwrap().cache, CacheChoice::Default);
+        assert_eq!(run(&["--no-cache"]).unwrap().cache, CacheChoice::Off);
+        assert_eq!(
+            run(&["--cache-dir", "/c"]).unwrap().cache,
+            CacheChoice::Dir("/c".into())
+        );
     }
 
     #[test]

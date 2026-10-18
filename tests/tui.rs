@@ -160,14 +160,18 @@ fn delete_error_can_be_ignored() {
     t.wait_gone("Can't delete");
     assert!(!d.path().join("dir/known").exists());
     assert!(d.path().join("dir/unknown").exists());
-    // The directory is still listed, now empty.
-    t.wait_for("e   4.0 KiB [###########] /dir");
+    // The directory is read again after the deletion, which finds the
+    // file the deletion did not know about.
+    t.wait_for(" /dir");
+    t.send(ENTER);
+    t.wait_for(" unknown");
+    t.wait_gone(" known");
     t.send("q");
     t.wait_exit();
 }
 
 #[test]
-fn refresh_rescans_the_current_directory() {
+fn refresh_checks_the_current_directory_again() {
     let d = sample();
     let mut t = start(&[], d.path());
     fs::write(d.path().join("fresh"), vec![0u8; 50_000]).unwrap();
@@ -532,4 +536,195 @@ fn thousands_separator_follows_the_locale() {
     t.send("q");
     t.send("q");
     t.wait_exit();
+}
+
+/// Starts the browser on `arg` with its caches in `cache`.
+fn start_cached(args: &[&str], dir: &Path, cache: &Path) -> Tui {
+    let env = [("XDG_CACHE_HOME", cache.to_str().unwrap())];
+    let t = Tui::spawn_env(args, dir, 24, 80, &env);
+    t.wait_for("for help");
+    t
+}
+
+fn cache_files(cache: &Path) -> Vec<std::path::PathBuf> {
+    match fs::read_dir(cache.join("fastdu")) {
+        Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn quit(mut t: Tui) {
+    t.send("q");
+    assert_eq!(t.wait_exit(), 0);
+}
+
+#[test]
+fn later_runs_start_from_the_cache_and_check_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = sample();
+    let cache = tempfile::tempdir().unwrap();
+    let t = start_cached(&["."], d.path(), cache.path());
+    t.wait_for("/big");
+    // A fresh scan has nothing to check.
+    assert!(!t.was_shown("checking"));
+    quit(t);
+    let files = cache_files(cache.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&files[0]), 0o600);
+    assert_eq!(mode(&cache.path().join("fastdu")), 0o700);
+
+    // Between runs a file grows in place, one goes and one appears.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(d.path().join("big/f1"))
+        .unwrap()
+        .write_all(&vec![b'z'; 500_000])
+        .unwrap();
+    fs::remove_file(d.path().join("small")).unwrap();
+    fs::write(d.path().join("later"), b"l").unwrap();
+
+    let t = start_cached(&["."], d.path(), cache.path());
+    t.wait_for(" later");
+    t.wait_gone(" small");
+    t.wait_until("big to be checked", |s| {
+        s.contains("/big") && !s.contains("304.0 KiB") && !s.contains("checking")
+    });
+    // The cached listing came first, marked as not checked yet.
+    assert!(t.was_shown("checking 3 dirs"));
+    t.wait_until("no unchecked rows", |s| {
+        !s.lines().any(|l| l.starts_with(" ~"))
+    });
+    quit(t);
+    assert_eq!(cache_files(cache.path()).len(), 1);
+}
+
+#[test]
+fn subdirectories_start_from_the_cache_of_their_parent() {
+    let d = sample();
+    let cache = tempfile::tempdir().unwrap();
+    quit(start_cached(&["."], d.path(), cache.path()));
+    let t = start_cached(&["big"], d.path(), cache.path());
+    t.wait_for(" f3");
+    assert!(t.was_shown("checking 1 dirs"));
+    t.wait_gone("checking");
+    quit(t);
+    // The subdirectory has a cache of its own now.
+    assert_eq!(cache_files(cache.path()).len(), 2);
+}
+
+#[test]
+fn no_cache_neither_reads_nor_writes_one() {
+    let d = sample();
+    let cache = tempfile::tempdir().unwrap();
+    quit(start_cached(&["--no-cache", "."], d.path(), cache.path()));
+    assert!(cache_files(cache.path()).is_empty());
+    quit(start_cached(&["."], d.path(), cache.path()));
+    let t = start_cached(&["--no-cache", "."], d.path(), cache.path());
+    t.wait_for("/big");
+    assert!(!t.was_shown("checking"));
+    quit(t);
+}
+
+#[test]
+fn explicit_cache_directory() {
+    let d = sample();
+    let cache = tempfile::tempdir().unwrap();
+    let elsewhere = cache.path().join("mine");
+    let dir_arg = elsewhere.to_str().unwrap();
+    quit(start_cached(
+        &["--cache-dir", dir_arg, "."],
+        d.path(),
+        cache.path(),
+    ));
+    assert!(cache_files(cache.path()).is_empty());
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+}
+
+#[test]
+fn damaged_caches_are_reported_and_replaced() {
+    let d = sample();
+    let cache = tempfile::tempdir().unwrap();
+    quit(start_cached(&["."], d.path(), cache.path()));
+    let file = cache_files(cache.path()).remove(0);
+    let mut data = fs::read(&file).unwrap();
+    // Damage the compressed body, past the header.
+    let n = data.len();
+    data[n - 10] ^= 0xff;
+    fs::write(&file, &data).unwrap();
+
+    let env = [("XDG_CACHE_HOME", cache.path().to_str().unwrap())];
+    let t = Tui::spawn_env(&["."], d.path(), 24, 80, &env);
+    t.wait_for("Ignoring the cache");
+    t.wait_for("Press any key to continue.");
+    let mut t = t;
+    t.send(" ");
+    t.wait_for("/big");
+    assert!(!t.was_shown("checking"));
+    quit(t);
+    // A good cache took its place.
+    let t = start_cached(&["."], d.path(), cache.path());
+    t.wait_for("/big");
+    assert!(t.was_shown("checking"));
+    assert!(!t.was_shown("Ignoring"));
+    quit(t);
+}
+
+#[test]
+fn a_replaced_directory_is_scanned_instead_of_using_its_cache() {
+    let d = sample();
+    let cache = tempfile::tempdir().unwrap();
+    quit(start_cached(&["big"], d.path(), cache.path()));
+    // The new directory exists before the old one goes, so it cannot get
+    // the old one's inode number.
+    fs::create_dir(d.path().join("big2")).unwrap();
+    fs::write(d.path().join("big2/other"), b"o").unwrap();
+    fs::remove_dir_all(d.path().join("big")).unwrap();
+    fs::rename(d.path().join("big2"), d.path().join("big")).unwrap();
+    let env = [("XDG_CACHE_HOME", cache.path().to_str().unwrap())];
+    let mut t = Tui::spawn_env(&["big"], d.path(), 24, 80, &env);
+    t.wait_for("is not the directory that was cached; scanning it.");
+    t.send(" ");
+    t.wait_for(" other");
+    assert!(!t.screen().contains(" f1"));
+    quit(t);
+}
+
+fn live_changes_show_up(mut t: Tui, d: &Path) {
+    t.wait_for("/big");
+    fs::write(d.join("appeared"), vec![b'a'; 10_000]).unwrap();
+    t.wait_for(" appeared");
+    // Also below the directory on screen.
+    fs::write(d.join("big/f4"), vec![b'x'; 300_000]).unwrap();
+    t.wait_until("big to grow", |s| {
+        s.contains("/big") && !s.contains("304.0 KiB")
+    });
+    t.send(ENTER);
+    t.wait_for(" f4");
+    fs::remove_file(d.join("big/f1")).unwrap();
+    t.wait_gone(" f1");
+    quit(t);
+}
+
+#[test]
+fn changes_made_while_browsing_show_up() {
+    let d = sample();
+    live_changes_show_up(start(&[], d.path()), d.path());
+}
+
+/// Without the privilege to watch whole file systems, directories around
+/// the one on screen are watched one by one.
+#[test]
+fn changes_show_up_without_privileges() {
+    let d = sample();
+    // SAFETY: plain call.
+    let line = if unsafe { libc::geteuid() } == 0 {
+        "setpriv --bounding-set -sys_admin --inh-caps -sys_admin fastdu ."
+    } else {
+        "fastdu ."
+    };
+    let t = Tui::spawn_shell(line, d.path(), 24, 80);
+    t.wait_for("for help");
+    live_changes_show_up(t, d.path());
 }

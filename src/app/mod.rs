@@ -7,6 +7,7 @@
 
 mod browse;
 mod delete;
+mod save;
 mod scan;
 mod session;
 mod shell;
@@ -14,7 +15,8 @@ mod shell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 
-use crate::cli::{Config, FileArg, Input, Output, ScanUi};
+use crate::cache::CacheDir;
+use crate::cli::{Config, ExportFormat, FileArg, Input, Output, ScanUi};
 use crate::errors::strerror;
 use crate::format::{self, NumberFormat};
 use crate::job::{Destination, ScanJob, Source};
@@ -23,6 +25,7 @@ use crate::sys;
 use crate::ui::ViewOptions;
 use crate::ui::screen::Theme;
 
+use browse::Setup;
 use scan::Target;
 use session::Session;
 
@@ -61,11 +64,16 @@ pub fn run(cfg: Config) -> Result<(), AppError> {
     sys::raise_nofile_limit();
 
     // The export file is opened (and created) before the import is read.
-    let export: Option<Box<dyn Write + Send>> = match &cfg.output {
+    let export: Option<(Box<dyn Write + Send>, ExportFormat)> = match &cfg.output {
         Output::Browse => None,
-        Output::Export(FileArg::Stdio) => Some(Box::new(io::stdout())),
-        Output::Export(FileArg::Path(p)) => Some(Box::new(
-            File::create(p).map_err(|e| open_error(&p.to_string_lossy(), &e))?,
+        Output::Export { file, format } => Some((
+            match file {
+                FileArg::Stdio => Box::new(io::stdout()),
+                FileArg::Path(p) => {
+                    Box::new(File::create(p).map_err(|e| open_error(&p.to_string_lossy(), &e))?)
+                }
+            },
+            *format,
         )),
     };
     let source = match &cfg.input {
@@ -83,8 +91,13 @@ pub fn run(cfg: Config) -> Result<(), AppError> {
             name: file.display().as_bytes().to_vec(),
         },
     };
-    let dev_tty = matches!(cfg.output, Output::Export(FileArg::Stdio))
-        || matches!(cfg.input, Input::Import(FileArg::Stdio));
+    let dev_tty = matches!(
+        cfg.output,
+        Output::Export {
+            file: FileArg::Stdio,
+            ..
+        }
+    ) || matches!(cfg.input, Input::Import(FileArg::Stdio));
     let opts = ViewOptions {
         fmt: NumberFormat::from_locale(cfg.si),
         extended: cfg.extended,
@@ -99,20 +112,39 @@ pub fn run(cfg: Config) -> Result<(), AppError> {
     }
 
     match export {
-        Some(out) => export_run(&mut session, source, out, cfg.extended),
-        None => browse::start(session, source, cfg.scan, cfg.extended),
+        Some((out, format)) => {
+            let destination = Destination::Export {
+                out,
+                format,
+                extended: cfg.extended,
+                fingerprint: cfg.scan.fingerprint(cfg.extended),
+            };
+            export_run(&mut session, source, destination)
+        }
+        None => {
+            // Only scans have a cache: imports show what the file says.
+            let cache = match &cfg.input {
+                Input::Scan(_) => CacheDir::locate(&cfg.cache).map_err(AppError::Message)?,
+                Input::Import(_) => None,
+            };
+            let setup = Setup {
+                source,
+                scan: cfg.scan,
+                extended: cfg.extended,
+                cache,
+            };
+            browse::start(session, setup)
+        }
     }
 }
 
 fn export_run(
     session: &mut Session,
     source: Source,
-    out: Box<dyn Write + Send>,
-    extended: bool,
+    destination: Destination,
 ) -> Result<(), AppError> {
     let loading = source.is_import();
-    let job =
-        ScanJob::spawn(source, Destination::Export { out, extended }).map_err(|e| job_error(&e))?;
+    let job = ScanJob::spawn(source, destination).map_err(|e| job_error(&e))?;
     let mut target = Target::export();
     match scan::drive(session, job, loading, &mut target)? {
         Outcome::Complete | Outcome::Aborted => Ok(()),

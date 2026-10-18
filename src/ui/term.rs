@@ -375,5 +375,8 @@ fn apply_style(out: &mut impl Write, s: Style) -> io::Result<()> {
     if s.reverse {
         queue!(out, SetAttribute(Attribute::Reverse))?;
     }
+    if s.dim {
+        queue!(out, SetAttribute(Attribute::Dim))?;
+    }
     Ok(())
 }

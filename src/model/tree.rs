@@ -1,12 +1,21 @@
 use std::collections::HashMap;
 use std::ops::Index;
 
-use super::{Ext, Flags, size_add, size_sub};
+use super::{Ext, Flags, Stamp, size_add, size_sub};
 
 /// Handle of a node inside a [`Tree`]. Only valid for the tree that created it
 /// and only until that node is removed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct NodeId(u32);
+
+/// A handle that stays recognizable after its node is removed: a slot that is
+/// reused for another node gets a new generation. For references kept while
+/// the tree changes (background work in flight).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NodeRef {
+    id: NodeId,
+    generation: u32,
+}
 
 /// An optional [`NodeId`] in four bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +50,8 @@ pub struct Node {
     first_child: Link,
     next: Link,
     prev: Link,
+    /// Unverified directories in this subtree, including itself.
+    pending: u32,
     flags: Flags,
 }
 
@@ -91,6 +102,12 @@ impl Node {
     pub fn is_dir(&self) -> bool {
         self.flags.contains(Flags::DIR)
     }
+
+    /// Number of directories in this subtree (itself included) whose
+    /// contents were not verified in this session.
+    pub fn pending(&self) -> u32 {
+        self.pending
+    }
 }
 
 /// The data of a node about to be inserted. Sizes are the item's own sizes;
@@ -98,12 +115,18 @@ impl Node {
 #[derive(Clone, Debug, Default)]
 pub struct NewNode {
     pub name: Box<[u8]>,
+    /// Only the flags in [`Flags::ITEM`].
     pub flags: Flags,
     pub size: u64,
     pub asize: u64,
     pub ino: u64,
     pub dev: u64,
     pub ext: Option<Ext>,
+    /// For directories: their stamp when they were read.
+    pub stamp: Option<Stamp>,
+    /// For directories: whether their contents are known to be current
+    /// (just scanned) rather than taken from a cache.
+    pub verified: bool,
 }
 
 /// Where a newly inserted node goes.
@@ -113,11 +136,23 @@ pub enum Attach {
     Root,
     /// A regular child of the given directory.
     Child(NodeId),
-    /// A node that is accounted for in the ancestors of `under` (inclusive)
-    /// but not listed as anyone's child. Used to build the replacement of a
-    /// subtree while the original is still in place; see
-    /// [`Tree::commit_replacement`].
-    Detached { under: Option<NodeId> },
+}
+
+/// What only directories have: their own sizes (the node holds the totals)
+/// and their stamp.
+#[derive(Clone, Copy, Debug)]
+struct DirInfo {
+    size: u64,
+    asize: u64,
+    stamp: Option<Stamp>,
+}
+
+/// Extended information of a node and, for directories, the latest
+/// modification time below them.
+#[derive(Clone, Copy, Debug)]
+struct ExtSlot {
+    own: Ext,
+    latest: u64,
 }
 
 /// Arena-allocated directory tree with hard-link aware size accounting.
@@ -131,8 +166,11 @@ pub enum Attach {
 #[derive(Debug, Default)]
 pub struct Tree {
     slots: Vec<Option<Node>>,
+    /// Generation of each slot, increased when its node is removed.
+    generations: Vec<u32>,
     /// Indexed like `slots`; empty unless the tree is extended.
-    exts: Vec<Option<Ext>>,
+    exts: Vec<Option<ExtSlot>>,
+    dirs: HashMap<NodeId, DirInfo>,
     extended: bool,
     free: Vec<u32>,
     root: Option<NodeId>,
@@ -175,6 +213,10 @@ impl Tree {
         }
     }
 
+    pub fn is_extended(&self) -> bool {
+        self.extended
+    }
+
     pub fn root(&self) -> Option<NodeId> {
         self.root
     }
@@ -192,11 +234,65 @@ impl Tree {
         self.slots.get(id.0 as usize).is_some_and(Option::is_some)
     }
 
+    /// A handle to `id` that can later tell whether it still refers to the
+    /// same node.
+    pub fn node_ref(&self, id: NodeId) -> NodeRef {
+        assert!(self.contains(id), "use of removed node {id:?}");
+        NodeRef {
+            id,
+            generation: self.generations[id.0 as usize],
+        }
+    }
+
+    /// The node a handle refers to, unless it has been removed since.
+    pub fn resolve(&self, r: NodeRef) -> Option<NodeId> {
+        (self.contains(r.id) && self.generations[r.id.0 as usize] == r.generation).then_some(r.id)
+    }
+
     /// The extended information of a node, if the tree keeps it and the node
     /// has it.
     pub fn ext(&self, id: NodeId) -> Option<&Ext> {
         assert!(self.contains(id), "use of removed node {id:?}");
-        self.exts.get(id.0 as usize).and_then(Option::as_ref)
+        self.exts
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .map(|e| &e.own)
+    }
+
+    /// The latest modification time of a node or anything below it.
+    pub fn latest_mtime(&self, id: NodeId) -> Option<u64> {
+        assert!(self.contains(id), "use of removed node {id:?}");
+        self.exts
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .map(|e| e.latest)
+    }
+
+    /// The node's own disk usage and apparent size (for directories, without
+    /// their contents).
+    pub fn own_sizes(&self, id: NodeId) -> (u64, u64) {
+        match self.dirs.get(&id) {
+            Some(d) => (d.size, d.asize),
+            None => (self[id].size, self[id].asize),
+        }
+    }
+
+    /// The stamp of a directory when it was read.
+    pub fn stamp(&self, id: NodeId) -> Option<Stamp> {
+        self.dirs.get(&id).and_then(|d| d.stamp)
+    }
+
+    /// Whether the node's size is known to be current: a directory when its
+    /// whole subtree was verified, anything else (including excluded
+    /// directories) when its directory was.
+    pub fn is_current(&self, id: NodeId) -> bool {
+        let node = &self[id];
+        if node.flags.is_walkable_dir() {
+            node.pending == 0
+        } else {
+            node.parent()
+                .is_none_or(|p| self[p].flags.contains(Flags::VERIFIED))
+        }
     }
 
     /// The children of a directory, in no particular order.
@@ -217,17 +313,7 @@ impl Tree {
         std::iter::successors(self[id].parent(), |&p| self[p].parent())
     }
 
-    /// Whether a node is part of its parent's list of children (the root and
-    /// detached nodes are not).
-    fn is_listed(&self, id: NodeId) -> bool {
-        let node = &self[id];
-        node.prev != Link::NONE
-            || node
-                .parent()
-                .is_some_and(|p| self[p].first_child.get() == Some(id))
-    }
-
-    /// Removes a listed node from its parent's list of children.
+    /// Removes a node from its parent's list of children.
     fn unlink(&mut self, id: NodeId) {
         let (parent, prev, next) = {
             let n = &self[id];
@@ -248,8 +334,25 @@ impl Tree {
         n.next = Link::NONE;
     }
 
+    /// Adds `pending` unverified directories to the counts of all ancestors
+    /// of `id` (negative to remove them).
+    fn add_pending_above(&mut self, id: NodeId, delta: i64) {
+        let mut cur = self[id].parent();
+        while let Some(p) = cur {
+            let n = self.node_mut(p);
+            n.pending =
+                u32::try_from(i64::from(n.pending) + delta).expect("pending count in range");
+            cur = n.parent();
+        }
+    }
+
     /// Inserts a node and accounts for it in all of its ancestors.
     pub fn insert(&mut self, attach: Attach, new: NewNode) -> NodeId {
+        assert!(
+            Flags::ITEM.contains(new.flags),
+            "only item flags can be given: {:?}",
+            new.flags
+        );
         let parent = match attach {
             Attach::Root => {
                 assert!(self.root.is_none(), "tree already has a root");
@@ -262,8 +365,14 @@ impl Tree {
                 );
                 Some(p)
             }
-            Attach::Detached { under } => under,
         };
+        let is_dir = new.flags.contains(Flags::DIR);
+        // Excluded directories have no contents to verify.
+        let unverified = new.flags.is_walkable_dir() && !new.verified;
+        let mut flags = new.flags;
+        if is_dir && !unverified {
+            flags.insert(Flags::VERIFIED);
+        }
         let node = Node {
             name: new.name,
             size: new.size,
@@ -275,7 +384,8 @@ impl Tree {
             first_child: Link::NONE,
             next: Link::NONE,
             prev: Link::NONE,
-            flags: new.flags,
+            pending: u32::from(unverified),
+            flags,
         };
         let id = match self.free.pop() {
             Some(slot) => {
@@ -288,17 +398,34 @@ impl Tree {
                     .filter(|&s| s != u32::MAX)
                     .expect("node arena exhausted");
                 self.slots.push(Some(node));
+                self.generations.push(0);
                 NodeId(slot)
             }
         };
         self.live += 1;
-        if self.extended {
+        if is_dir {
+            self.dirs.insert(
+                id,
+                DirInfo {
+                    size: new.size,
+                    asize: new.asize,
+                    stamp: new.stamp,
+                },
+            );
+        }
+        let mtime = if self.extended {
             let slot = id.0 as usize;
             if self.exts.len() <= slot {
                 self.exts.resize(slot + 1, None);
             }
-            self.exts[slot] = new.ext;
-        }
+            self.exts[slot] = new.ext.map(|own| ExtSlot {
+                own,
+                latest: own.mtime,
+            });
+            new.ext.map(|e| e.mtime)
+        } else {
+            None
+        };
         match attach {
             Attach::Root => self.root = Some(id),
             Attach::Child(p) => {
@@ -309,11 +436,9 @@ impl Tree {
                 self.node_mut(id).next = first;
                 self.node_mut(p).first_child = Link::to(Some(id));
             }
-            Attach::Detached { .. } => {}
         }
 
-        let (flags, size, asize) = (new.flags, new.size, new.asize);
-        let mtime = new.ext.map(|e| e.mtime).filter(|_| self.extended);
+        let (size, asize) = (new.size, new.asize);
         let hardlink = flags.contains(Flags::HLNKC);
         let mut cur = parent;
         while let Some(p) = cur {
@@ -323,6 +448,7 @@ impl Tree {
                 n.asize = size_add(n.asize, asize);
             }
             n.items += 1;
+            n.pending += u32::from(unverified);
             if flags.intersects(Flags::ERR | Flags::SERR) {
                 n.flags.insert(Flags::SERR);
             }
@@ -330,7 +456,7 @@ impl Tree {
             if let Some(mtime) = mtime
                 && let Some(ext) = self.exts[p.0 as usize].as_mut()
             {
-                ext.mtime = ext.mtime.max(mtime);
+                ext.latest = ext.latest.max(mtime);
             }
         }
 
@@ -373,7 +499,8 @@ impl Tree {
     }
 
     /// Removes a node and everything below it, undoing its contribution to
-    /// all ancestors and recomputing their sub-error state.
+    /// all ancestors and recomputing their sub-error state and latest
+    /// modification time.
     pub fn remove_subtree(&mut self, id: NodeId) {
         let mut postorder = Vec::new();
         let mut stack = vec![(id, false)];
@@ -391,21 +518,8 @@ impl Tree {
         // directories inside the removed subtree, so that `id`'s own totals
         // no longer contain them when it is subtracted below.
         for &n in &postorder {
-            let node = &self[n];
-            if !node.flags.contains(Flags::HLNKC) {
-                continue;
-            }
-            let key = (node.dev, node.ino);
-            let (size, asize) = (node.size, node.asize);
-            for p in self.uncounted_ancestors(n, key) {
-                let pn = self.node_mut(p);
-                pn.size = size_sub(pn.size, size);
-                pn.asize = size_sub(pn.asize, asize);
-            }
-            let group = self.links.get_mut(&key).expect("hard link not registered");
-            group.retain(|&m| m != n);
-            if group.is_empty() {
-                self.links.remove(&key);
+            if self[n].flags.contains(Flags::HLNKC) {
+                self.unlink_hardlink(n);
             }
         }
 
@@ -416,6 +530,7 @@ impl Tree {
             (node.size, node.asize)
         };
         let items = node.items + 1;
+        let pending = node.pending;
         let parent = node.parent();
         let mut cur = parent;
         while let Some(p) = cur {
@@ -423,24 +538,46 @@ impl Tree {
             n.size = size_sub(n.size, size);
             n.asize = size_sub(n.asize, asize);
             n.items -= items;
+            n.pending -= pending;
             cur = n.parent();
         }
 
-        if self.is_listed(id) {
+        if parent.is_some() {
             self.unlink(id);
-        }
-        if self.root == Some(id) {
+        } else {
             self.root = None;
         }
         for n in postorder {
-            self.slots[n.0 as usize] = None;
-            if let Some(ext) = self.exts.get_mut(n.0 as usize) {
+            let slot = n.0 as usize;
+            self.slots[slot] = None;
+            self.generations[slot] = self.generations[slot].wrapping_add(1);
+            if let Some(ext) = self.exts.get_mut(slot) {
                 *ext = None;
             }
+            self.dirs.remove(&n);
             self.free.push(n.0);
             self.live -= 1;
         }
         self.refresh_suberr(parent);
+        self.refresh_latest(parent);
+    }
+
+    /// Subtracts hard link `n` from the directories where it is the last
+    /// link to its inode and forgets it.
+    fn unlink_hardlink(&mut self, n: NodeId) {
+        let node = &self[n];
+        let key = (node.dev, node.ino);
+        let (size, asize) = (node.size, node.asize);
+        for p in self.uncounted_ancestors(n, key) {
+            let pn = self.node_mut(p);
+            pn.size = size_sub(pn.size, size);
+            pn.asize = size_sub(pn.asize, asize);
+        }
+        let group = self.links.get_mut(&key).expect("hard link not registered");
+        group.retain(|&m| m != n);
+        if group.is_empty() {
+            self.links.remove(&key);
+        }
     }
 
     /// Recomputes the SERR flag upwards from `start`, stopping as soon as a
@@ -460,42 +597,150 @@ impl Tree {
         }
     }
 
-    /// Swaps a detached replacement (see [`Attach::Detached`]) into the place
-    /// of `orig` and removes `orig`. Both must hang under the same parent.
-    pub fn commit_replacement(&mut self, orig: NodeId, new: NodeId) {
-        let parent = self[orig].parent();
-        assert_eq!(
-            self[new].parent(),
-            parent,
-            "replacement under a different parent"
-        );
-        assert!(!self.is_listed(new), "replacement is not detached");
-        match parent {
-            Some(p) => {
-                assert!(self.is_listed(orig), "original not listed in its parent");
-                let (prev, next) = (self[orig].prev, self[orig].next);
-                match prev.get() {
-                    Some(pr) => self.node_mut(pr).next = Link::to(Some(new)),
-                    None => self.node_mut(p).first_child = Link::to(Some(new)),
-                }
-                if let Some(nx) = next.get() {
-                    self.node_mut(nx).prev = Link::to(Some(new));
-                }
-                let n = self.node_mut(new);
-                n.prev = prev;
-                n.next = next;
-                let o = self.node_mut(orig);
-                o.prev = Link::NONE;
-                o.next = Link::NONE;
-            }
-            None => {
-                assert_eq!(self.root, Some(orig), "detached original without a parent");
-                self.root = Some(new);
-            }
+    /// Recomputes the latest modification time upwards from `start`,
+    /// stopping as soon as a directory's value does not change.
+    fn refresh_latest(&mut self, start: Option<NodeId>) {
+        if !self.extended {
+            return;
         }
-        let selected = self[orig].flags.contains(Flags::SELECTED);
-        self.node_mut(new).flags.set(Flags::SELECTED, selected);
-        self.remove_subtree(orig);
+        let mut cur = start;
+        while let Some(p) = cur {
+            let Some(own) = self.exts[p.0 as usize].map(|e| e.own.mtime) else {
+                return;
+            };
+            let latest = self
+                .children(p)
+                .filter_map(|c| self.exts[c.0 as usize].map(|e| e.latest))
+                .fold(own, u64::max);
+            let slot = self.exts[p.0 as usize].as_mut().expect("checked above");
+            if slot.latest == latest {
+                return;
+            }
+            slot.latest = latest;
+            cur = self[p].parent();
+        }
+    }
+
+    /// Replaces the data of a file (or other non-directory) with a newer
+    /// reading of it. Returns the node that now represents the item: the
+    /// same one, unless its hard-link identity changed, in which case it is
+    /// re-inserted (keeping the cursor mark).
+    pub fn update_leaf(&mut self, id: NodeId, new: NewNode) -> NodeId {
+        let node = &self[id];
+        assert!(
+            !node.is_dir() && !new.flags.contains(Flags::DIR),
+            "update_leaf is for non-directories"
+        );
+        let parent = node.parent().expect("files have a parent");
+        let in_place = !node.flags.contains(Flags::HLNKC) && !new.flags.contains(Flags::HLNKC);
+        if !in_place {
+            let selected = node.flags.contains(Flags::SELECTED);
+            self.remove_subtree(id);
+            let id = self.insert(Attach::Child(parent), new);
+            self.set_selected(id, selected);
+            return id;
+        }
+        let (old_size, old_asize, old_err) =
+            (node.size, node.asize, node.flags.contains(Flags::ERR));
+        let mut cur = Some(parent);
+        while let Some(p) = cur {
+            let n = self.node_mut(p);
+            n.size = size_add(size_sub(n.size, old_size), new.size);
+            n.asize = size_add(size_sub(n.asize, old_asize), new.asize);
+            cur = n.parent();
+        }
+        let selected = self[id].flags.contains(Flags::SELECTED);
+        let n = self.node_mut(id);
+        n.size = new.size;
+        n.asize = new.asize;
+        n.ino = new.ino;
+        n.dev = new.dev;
+        n.flags = new.flags;
+        n.flags.set(Flags::SELECTED, selected);
+        self.set_ext(id, new.ext);
+        self.after_flags_change(id, old_err);
+        self.refresh_latest(Some(parent));
+        id
+    }
+
+    /// Replaces a directory's own data (not its contents) with a newer
+    /// reading. Its verification state is kept.
+    pub fn update_dir(&mut self, id: NodeId, new: NewNode) {
+        let node = &self[id];
+        assert!(
+            node.is_dir() && new.flags.contains(Flags::DIR),
+            "update_dir is for directories"
+        );
+        let old_err = node.flags.contains(Flags::ERR);
+        let info = self.dirs.get(&id).copied().expect("directories have info");
+        let mut cur = Some(id);
+        while let Some(p) = cur {
+            let n = self.node_mut(p);
+            n.size = size_add(size_sub(n.size, info.size), new.size);
+            n.asize = size_add(size_sub(n.asize, info.asize), new.asize);
+            cur = n.parent();
+        }
+        self.dirs.insert(
+            id,
+            DirInfo {
+                size: new.size,
+                asize: new.asize,
+                stamp: new.stamp,
+            },
+        );
+        let n = self.node_mut(id);
+        let kept = n.flags & (Flags::SERR | Flags::SELECTED | Flags::VERIFIED);
+        n.flags = new.flags | kept;
+        n.ino = new.ino;
+        n.dev = new.dev;
+        self.set_ext(id, new.ext);
+        self.after_flags_change(id, old_err);
+        self.refresh_latest(Some(id));
+    }
+
+    /// Sets the own extended information; for directories, callers
+    /// recompute `latest` from the contents afterwards.
+    fn set_ext(&mut self, id: NodeId, ext: Option<Ext>) {
+        if self.extended {
+            self.exts[id.0 as usize] = ext.map(|own| ExtSlot {
+                own,
+                latest: own.mtime,
+            });
+        }
+    }
+
+    /// Updates the ancestors' sub-error state after `id`'s ERR flag may have
+    /// changed from `old_err`.
+    fn after_flags_change(&mut self, id: NodeId, old_err: bool) {
+        let err = self[id].flags.intersects(Flags::ERR | Flags::SERR);
+        if err && !old_err {
+            let mut cur = self[id].parent();
+            while let Some(p) = cur {
+                let n = self.node_mut(p);
+                n.flags.insert(Flags::SERR);
+                cur = n.parent();
+            }
+        } else if !err && old_err {
+            let parent = self[id].parent();
+            self.refresh_suberr(parent);
+        }
+    }
+
+    /// Marks a directory's contents as verified (or not) in this session.
+    pub fn set_verified(&mut self, id: NodeId, verified: bool) {
+        let node = &self[id];
+        assert!(
+            node.flags.is_walkable_dir(),
+            "only directories with contents are verified"
+        );
+        if node.flags.contains(Flags::VERIFIED) == verified {
+            return;
+        }
+        let delta: i64 = if verified { -1 } else { 1 };
+        let n = self.node_mut(id);
+        n.flags.set(Flags::VERIFIED, verified);
+        n.pending = u32::try_from(i64::from(n.pending) + delta).expect("pending count in range");
+        self.add_pending_above(id, delta);
     }
 
     /// All links to the same inode as `id` that are present in the tree,
@@ -530,7 +775,7 @@ impl Tree {
         let mut parts: Vec<&[u8]> = vec![self[id].name()];
         parts.extend(self.ancestors(id).map(|a| self[a].name()));
         parts.reverse();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(parts.iter().map(|p| p.len() + 1).sum());
         for (i, part) in parts.iter().enumerate() {
             if i > 0 {
                 out.push(b'/');
@@ -700,68 +945,6 @@ mod tests {
     }
 
     #[test]
-    fn replacement_keeps_totals_consistent_with_shared_links() {
-        let mut t = Tree::new(false);
-        let root = t.insert(Attach::Root, dir("/r", 0));
-        let before = t.insert(Attach::Child(root), file("before", 1, 1));
-        let a = t.insert(Attach::Child(root), dir("a", 0));
-        t.insert(Attach::Child(a), link("x1", 5, 100, 100));
-        t.insert(Attach::Child(a), file("old", 10, 10));
-        t.insert(Attach::Child(root), link("x2", 5, 100, 100));
-        t.set_selected(a, true);
-        assert_eq!(totals(&t, root), (111, 111, 5));
-
-        let new = t.insert(Attach::Detached { under: Some(root) }, dir("a", 0));
-        // A detached node is not listed and does not disturb its siblings.
-        assert_eq!(names(&t, root), ["a", "before", "x2"]);
-        t.insert(Attach::Child(new), link("x1", 5, 100, 100));
-        t.insert(Attach::Child(new), file("fresh", 30, 30));
-        t.commit_replacement(a, new);
-
-        assert_eq!(names(&t, root), ["a", "before", "x2"]);
-        assert_eq!(child(&t, root, "a"), new);
-        assert_eq!(totals(&t, new), (130, 130, 2));
-        assert_eq!(totals(&t, root), (131, 131, 5));
-        assert!(t[new].flags().contains(Flags::SELECTED));
-        assert_eq!(t.path_of(child(&t, new, "fresh")), b"/r/a/fresh");
-        // The sibling links around the replaced node still work.
-        t.remove_subtree(before);
-        t.remove_subtree(new);
-        assert_eq!(names(&t, root), ["x2"]);
-    }
-
-    #[test]
-    fn aborted_replacement_leaves_tree_unchanged() {
-        let mut t = Tree::new(false);
-        let root = t.insert(Attach::Root, dir("/r", 0));
-        let a = t.insert(Attach::Child(root), dir("a", 0));
-        t.insert(Attach::Child(a), file("f", 10, 10));
-        let before = totals(&t, root);
-        let new = t.insert(Attach::Detached { under: Some(root) }, dir("a", 0));
-        let mut err = file("bad", 0, 0);
-        err.flags.insert(Flags::ERR);
-        t.insert(Attach::Child(new), err);
-        assert!(t[root].flags().contains(Flags::SERR));
-        t.remove_subtree(new);
-        assert_eq!(totals(&t, root), before);
-        assert!(!t[root].flags().contains(Flags::SERR));
-        assert_eq!(names(&t, root), ["a"]);
-    }
-
-    #[test]
-    fn replacing_the_root() {
-        let mut t = Tree::new(false);
-        let root = t.insert(Attach::Root, dir("/r", 0));
-        t.insert(Attach::Child(root), file("old", 1, 1));
-        let new = t.insert(Attach::Detached { under: None }, dir("/r", 0));
-        t.insert(Attach::Child(new), file("new", 2, 2));
-        t.commit_replacement(root, new);
-        assert_eq!(t.root(), Some(new));
-        assert_eq!(names(&t, new), ["new"]);
-        assert_eq!(t.len(), 2);
-    }
-
-    #[test]
     fn suberror_is_cleared_when_the_failing_item_goes_away() {
         let mut t = Tree::new(false);
         let root = t.insert(Attach::Root, dir("/r", 0));
@@ -796,7 +979,7 @@ mod tests {
                 ..dir("/r", 0)
             },
         );
-        t.insert(
+        let l = t.insert(
             Attach::Child(root),
             NewNode {
                 ext: ext(50),
@@ -811,7 +994,12 @@ mod tests {
             },
         );
         let plain = t.insert(Attach::Child(root), file("noext", 1, 1));
-        assert_eq!(t.ext(root).unwrap().mtime, 50);
+        // The directory keeps its own time; the latest time covers its
+        // contents, and goes down again when the newest item goes away.
+        assert_eq!(t.ext(root).unwrap().mtime, 5);
+        assert_eq!(t.latest_mtime(root), Some(50));
+        t.remove_subtree(l);
+        assert_eq!(t.latest_mtime(root), Some(20));
         assert_eq!(t.ext(f).unwrap().mtime, 20);
         assert_eq!(t.ext(plain), None);
         // A freed slot does not leak its information to the next node.
@@ -858,5 +1046,115 @@ mod tests {
         let b = t.insert(Attach::Child(root), file("b", 1, 1));
         assert_eq!(t.len(), 2);
         assert_eq!(t[b].name(), b"b");
+    }
+
+    #[test]
+    fn pending_counts_unverified_directories() {
+        let mut t = Tree::new(false);
+        let root = t.insert(Attach::Root, dir("/r", 0));
+        let a = t.insert(Attach::Child(root), dir("a", 0));
+        let b = t.insert(Attach::Child(a), dir("b", 0));
+        t.insert(Attach::Child(b), file("f", 1, 1));
+        let fresh = t.insert(
+            Attach::Child(root),
+            NewNode {
+                verified: true,
+                ..dir("fresh", 0)
+            },
+        );
+        assert_eq!(t[root].pending(), 3);
+        assert_eq!(t[a].pending(), 2);
+        assert_eq!(t[fresh].pending(), 0);
+        assert!(t.is_current(fresh));
+        assert!(!t.is_current(a));
+
+        t.set_verified(b, true);
+        assert_eq!(
+            (t[root].pending(), t[a].pending(), t[b].pending()),
+            (2, 1, 0)
+        );
+        assert!(t.is_current(b));
+        // A file is current when its directory is.
+        let f = t.children(b).next().unwrap();
+        assert!(t.is_current(f));
+        t.set_verified(b, true);
+        assert_eq!(t[root].pending(), 2);
+        t.set_verified(root, true);
+        t.set_verified(a, true);
+        assert_eq!(t[root].pending(), 0);
+        t.set_verified(a, false);
+        assert_eq!(t[root].pending(), 1);
+        t.remove_subtree(a);
+        assert_eq!(t[root].pending(), 0);
+    }
+
+    #[test]
+    fn leaves_are_updated_in_place() {
+        let mut t = Tree::new(false);
+        let root = t.insert(Attach::Root, dir("/r", 10));
+        let a = t.insert(Attach::Child(root), dir("a", 10));
+        let f = t.insert(Attach::Child(a), file("f", 100, 90));
+        t.set_selected(f, true);
+        let r = t.node_ref(f);
+        let same = t.update_leaf(f, file("f", 4000, 3500));
+        assert_eq!(same, f);
+        assert_eq!(t.resolve(r), Some(f));
+        assert_eq!(totals(&t, a), (4010, 3510, 1));
+        assert_eq!(totals(&t, root), (4020, 3520, 2));
+        assert!(t[f].flags().contains(Flags::SELECTED));
+        // An unreadable item marks its ancestors, and the mark goes away
+        // when it is readable again.
+        let mut bad = file("f", 0, 0);
+        bad.flags.insert(Flags::ERR);
+        t.update_leaf(f, bad);
+        assert!(t[root].flags().contains(Flags::SERR));
+        t.update_leaf(f, file("f", 1, 1));
+        assert!(!t[root].flags().contains(Flags::SERR));
+        assert_eq!(totals(&t, root), (21, 21, 2));
+    }
+
+    #[test]
+    fn leaves_that_change_hard_link_identity_are_reinserted() {
+        let mut t = Tree::new(false);
+        let root = t.insert(Attach::Root, dir("/r", 0));
+        let a = t.insert(Attach::Child(root), dir("a", 0));
+        t.insert(Attach::Child(a), link("x1", 5, 100, 100));
+        let x2 = t.insert(Attach::Child(root), link("x2", 5, 100, 100));
+        t.set_selected(x2, true);
+        let old = t.node_ref(x2);
+        assert_eq!(totals(&t, root), (100, 100, 3));
+        // x2 is now a file of its own.
+        let new = t.update_leaf(x2, file("x2", 30, 30));
+        assert_eq!(totals(&t, root), (130, 130, 3));
+        assert!(t[new].flags().contains(Flags::SELECTED));
+        // The old handle no longer resolves, even though the slot was reused.
+        assert_eq!(new, x2);
+        assert_eq!(t.resolve(old), None);
+        assert_eq!(t.links_of(child(&t, a, "x1")).len(), 1);
+    }
+
+    #[test]
+    fn directories_update_their_own_sizes_and_keep_contents() {
+        let mut t = Tree::new(false);
+        let root = t.insert(Attach::Root, dir("/r", 4096));
+        let a = t.insert(Attach::Child(root), dir("a", 4096));
+        t.insert(Attach::Child(a), file("f", 100, 100));
+        t.set_verified(a, true);
+        assert_eq!(t.own_sizes(a), (4096, 4096));
+        let mut new = dir("a", 12288);
+        new.stamp = Some(Stamp {
+            mtime: 7,
+            ..Stamp::default()
+        });
+        t.update_dir(a, new);
+        assert_eq!(t.own_sizes(a), (12288, 12288));
+        assert_eq!(totals(&t, a), (12388, 12388, 1));
+        assert_eq!(totals(&t, root), (16484, 16484, 2));
+        assert_eq!(t.stamp(a).unwrap().mtime, 7);
+        assert!(t[a].flags().contains(Flags::VERIFIED));
+        let mut broken = dir("a", 12288);
+        broken.flags.insert(Flags::ERR);
+        t.update_dir(a, broken);
+        assert!(t[root].flags().contains(Flags::SERR));
     }
 }

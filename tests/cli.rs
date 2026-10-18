@@ -291,3 +291,62 @@ fn running_out_of_descriptors_is_not_fatal() {
     assert!(out.contains("\"read_error\":true"), "{out}");
     assert!(out.ends_with("]]"));
 }
+
+#[test]
+fn binary_exports_import_like_json() {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir_all(d.path().join("a/b")).unwrap();
+    fs::write(d.path().join("a/b/c"), vec![1u8; 3000]).unwrap();
+    fs::hard_link(d.path().join("a/b/c"), d.path().join("a/hl")).unwrap();
+    fs::write(d.path().join("x.tmp"), b"t").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let json = out.path().join("scan.json");
+    let bin = out.path().join("scan.bin");
+    for (flag, file) in [("-o", &json), ("-O", &bin)] {
+        cmd()
+            .args(["-e", "--exclude", "*.tmp", flag])
+            .arg(file)
+            .arg(d.path())
+            .assert()
+            .success();
+    }
+    let original = fs::read(&json).unwrap();
+    let binary = fs::read(&bin).unwrap();
+    assert!(binary.starts_with(b"FASTDU\0B"));
+    assert!(binary.len() < original.len());
+    let body = |j: &[u8]| j[j.iter().position(|&b| b == b'\n').unwrap()..].to_vec();
+    let from_file = cmd()
+        .args(["-e", "-f"])
+        .arg(&bin)
+        .args(["-o", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        from_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_file.stderr)
+    );
+    assert_eq!(body(&original), body(&from_file.stdout));
+    // Through a pipe, recognized by its magic.
+    let piped = cmd()
+        .args(["-e", "-f", "-", "-o", "-"])
+        .write_stdin(binary.clone())
+        .output()
+        .unwrap();
+    assert_eq!(body(&original), body(&piped.stdout));
+    // Damage is reported, not silently imported.
+    let mut damaged = binary;
+    let at = damaged.len() - 10;
+    damaged[at] ^= 0xff;
+    let out = cmd()
+        .args(["-f", "-", "-o", "-"])
+        .write_stdin(damaged)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with("Invalid binary data"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
