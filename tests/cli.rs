@@ -11,6 +11,8 @@ use common::BIN;
 
 fn cmd() -> Cmd {
     let mut c = Cmd::new(BIN);
+    // Few scanning threads: the test machines are shared.
+    c.arg("-t2");
     c.env("LC_ALL", "C");
     c
 }
@@ -127,17 +129,21 @@ fn import_to_export_conversion_is_lossless() {
 #[test]
 fn export_to_file_shows_a_status_line() {
     let d = tempfile::tempdir().unwrap();
-    fs::write(d.path().join("f"), b"x").unwrap();
+    for i in 0..50 {
+        fs::write(d.path().join(format!("f{i}")), b"x").unwrap();
+    }
+    let target = tempfile::tempdir().unwrap();
     let out = cmd()
         .arg("-o")
-        .arg(d.path().join("out.json"))
+        .arg(target.path().join("out.json"))
         .arg(d.path())
         .output()
         .unwrap();
     assert!(out.status.success());
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.starts_with('\r'), "{err:?}");
-    assert!(err.ends_with(" files\n"), "{err:?}");
+    // The last line is up to date: the directory and its 50 files.
+    assert!(err.ends_with("      51 files\n"), "{err:?}");
     // -0 is silent.
     let out = cmd()
         .args(["-0", "-o"])
@@ -229,27 +235,16 @@ fn platform_options() {
         .stderr("This feature is not supported on your platform\n");
 }
 
-/// With very few file descriptors, directories deeper than the limit cannot
-/// be opened. That is reported on each such directory, and the scan
-/// completes.
-#[test]
-fn running_out_of_descriptors_marks_directories_unreadable() {
-    let d = tempfile::tempdir().unwrap();
-    let mut path = d.path().to_path_buf();
-    for i in 0..40 {
-        path.push(format!("d{i}"));
-    }
-    fs::create_dir_all(&path).unwrap();
-    fs::write(path.join("leaf"), b"x").unwrap();
-
+/// Runs an export of `dir` with at most `limit` open files.
+fn export_with_fd_limit(dir: &std::path::Path, limit: libc::rlim_t) -> (bool, String) {
     let mut c = Command::new(BIN);
-    c.args(["-o-"]).arg(d.path()).stdout(Stdio::piped());
+    c.args(["-t4", "-o-"]).arg(dir).stdout(Stdio::piped());
     // SAFETY: setrlimit is async-signal-safe.
     unsafe {
-        c.pre_exec(|| {
+        c.pre_exec(move || {
             let lim = libc::rlimit {
-                rlim_cur: 24,
-                rlim_max: 24,
+                rlim_cur: limit,
+                rlim_max: limit,
             };
             if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -258,9 +253,41 @@ fn running_out_of_descriptors_marks_directories_unreadable() {
         });
     }
     let out = c.output().unwrap();
-    assert!(out.status.success());
-    let out = String::from_utf8(out.stdout).unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// A directory is only held open while it still has unread subdirectories,
+/// so a chain far deeper than the descriptor limit needs few descriptors.
+#[test]
+fn deep_chains_need_few_descriptors() {
+    let d = tempfile::tempdir().unwrap();
+    let mut path = d.path().to_path_buf();
+    for i in 0..300 {
+        path.push(format!("d{i}"));
+    }
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("leaf"), b"x").unwrap();
+    let (ok, out) = export_with_fd_limit(d.path(), 24);
+    assert!(ok);
+    assert!(!out.contains("read_error"), "{out}");
+    assert!(out.contains("{\"name\":\"leaf\""));
+    assert_eq!(out.matches("{\"name\":").count(), 1 + 300 + 1);
+}
+
+/// When descriptors do run out, the directories that cannot be opened are
+/// reported as unreadable and the scan still completes.
+#[test]
+fn running_out_of_descriptors_is_not_fatal() {
+    let d = tempfile::tempdir().unwrap();
+    let mut path = d.path().to_path_buf();
+    for i in 0..100 {
+        path.push(format!("d{i}"));
+        for s in 0..3 {
+            fs::create_dir_all(path.join(format!("side{s}"))).unwrap();
+        }
+    }
+    let (ok, out) = export_with_fd_limit(d.path(), 10);
+    assert!(ok);
     assert!(out.contains("\"read_error\":true"), "{out}");
-    assert!(!out.contains("leaf"));
     assert!(out.ends_with("]]"));
 }

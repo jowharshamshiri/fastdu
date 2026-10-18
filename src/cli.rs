@@ -7,6 +7,7 @@
 //! left to right; `--help` and `--version` act as soon as they are seen.
 
 use std::ffi::{OsStr, OsString};
+use std::num::NonZeroUsize;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -133,6 +134,7 @@ enum Opt {
     Si,
     ConfirmQuit,
     Color,
+    Threads,
 }
 
 /// (option, takes an argument, names)
@@ -158,6 +160,7 @@ const OPTIONS: &[(Opt, bool, &[&str])] = &[
     (Opt::Si, false, &["--si"]),
     (Opt::ConfirmQuit, false, &["--confirm-quit"]),
     (Opt::Color, true, &["--color"]),
+    (Opt::Threads, true, &["-t", "--threads"]),
 ];
 
 fn find_option(name: &[u8]) -> Option<(Opt, bool)> {
@@ -330,6 +333,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 }
                 scan.exclude_firmlinks = true;
             }
+            Opt::Threads => {
+                let v = value();
+                scan.threads = v
+                    .to_str()
+                    .and_then(|t| t.parse::<NonZeroUsize>().ok())
+                    .ok_or_else(|| format!("Invalid number of threads: {}", v.to_string_lossy()))?;
+            }
             Opt::Color => {
                 let v = value();
                 color = match v.as_bytes() {
@@ -396,6 +406,10 @@ pub fn help_text() -> String {
     line(
         "--exclude-caches",
         "Exclude directories containing CACHEDIR.TAG",
+    );
+    line(
+        "-t, --threads N",
+        "Read directories with N threads (default: one per CPU)",
     );
     if cfg!(target_os = "linux") {
         line(
@@ -479,6 +493,21 @@ mod tests {
     fn double_dash_ends_options() {
         let c = run(&["--", "-weird-dir"]).unwrap();
         assert_eq!(c.input, Input::Scan(PathBuf::from("-weird-dir")));
+    }
+
+    #[test]
+    fn thread_count() {
+        assert_eq!(run(&["-t", "3"]).unwrap().scan.threads.get(), 3);
+        assert_eq!(run(&["--threads=1"]).unwrap().scan.threads.get(), 1);
+        assert_eq!(
+            run(&[]).unwrap().scan.threads,
+            crate::scan::default_threads()
+        );
+        assert_eq!(run(&["-t0"]).unwrap_err(), "Invalid number of threads: 0");
+        assert_eq!(
+            run(&["-t", "x"]).unwrap_err(),
+            "Invalid number of threads: x"
+        );
     }
 
     #[test]

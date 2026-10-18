@@ -1,9 +1,15 @@
 //! The listing of the directory being browsed: sort order, hidden items,
 //! the cursor and the scroll position.
 //!
-//! The cursor position of every directory is remembered in its children's
-//! [`Flags::SELECTED`] bit, so returning to a directory puts the cursor back
-//! where it was.
+//! The listing is materialized when a directory is opened (or re-sorted,
+//! filtered or reloaded), so moving the cursor and drawing only touch the
+//! rows on screen. The cursor position of every directory is remembered in
+//! its children's [`Flags::SELECTED`] bit, so returning to a directory puts
+//! the cursor back where it was.
+//!
+//! The rows refer to tree nodes: after the tree changes, the owner must
+//! call [`DirList::reload`] (or open another directory) before using the
+//! listing again.
 
 use std::cmp::Ordering;
 
@@ -52,10 +58,16 @@ pub struct DirList {
     parent_selected: bool,
     sort: Sort,
     hide: bool,
-    max_size: u64,
-    max_asize: u64,
+    /// All children of the open directory, sorted.
+    entries: Vec<NodeId>,
+    /// The visible rows, in display order.
+    rows: Vec<Row>,
+    /// Index into `rows`; meaningless while `rows` is empty.
+    cursor: usize,
     /// Index of the first row on screen.
     top: Option<usize>,
+    max_size: u64,
+    max_asize: u64,
 }
 
 impl Default for DirList {
@@ -70,9 +82,12 @@ impl Default for DirList {
                 dirs_first: false,
             },
             hide: false,
+            entries: Vec::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            top: None,
             max_size: 0,
             max_asize: 0,
-            top: None,
         }
     }
 }
@@ -84,7 +99,8 @@ fn is_hidden_name(node: &Node) -> bool {
         || node.name().last() == Some(&b'~')
 }
 
-fn cmp_nodes(sort: Sort, x: &Node, y: &Node) -> Ordering {
+fn cmp_nodes(tree: &Tree, sort: Sort, a: NodeId, b: NodeId) -> Ordering {
+    let (x, y) = (&tree[a], &tree[b]);
     if sort.dirs_first && x.is_dir() != y.is_dir() {
         return if x.is_dir() {
             Ordering::Less
@@ -97,8 +113,8 @@ fn cmp_nodes(sort: Sort, x: &Node, y: &Node) -> Ordering {
     let asize = || x.asize().cmp(&y.asize());
     let items = || x.items().cmp(&y.items());
     let mtime = || {
-        let m = |n: &Node| n.ext().map_or(0, |e| e.mtime);
-        m(x).cmp(&m(y))
+        let m = |id| tree.ext(id).map_or(0, |e| e.mtime);
+        m(a).cmp(&m(b))
     };
     let r = match sort.col {
         SortCol::Name => name().then_with(size).then_with(asize).then_with(items),
@@ -128,248 +144,177 @@ impl DirList {
         (self.max_size, self.max_asize)
     }
 
-    fn len(&self, tree: &Tree) -> usize {
-        self.dir.map_or(0, |d| tree[d].children().len()) + usize::from(self.has_parent)
-    }
-
-    fn row_at(&self, tree: &Tree, i: usize) -> Row {
-        if self.has_parent && i == 0 {
-            Row::Parent
-        } else {
-            let dir = self.dir.expect("rows exist only for an open directory");
-            Row::Node(tree[dir].children()[i - usize::from(self.has_parent)])
-        }
-    }
-
-    fn index_of(&self, tree: &Tree, row: Row) -> Option<usize> {
-        match row {
-            Row::Parent => self.has_parent.then_some(0),
-            Row::Node(id) => {
-                let dir = self.dir?;
-                tree[dir]
-                    .children()
-                    .iter()
-                    .position(|&c| c == id)
-                    .map(|p| p + usize::from(self.has_parent))
-            }
-        }
-    }
-
-    fn hidden_at(&self, tree: &Tree, i: usize) -> bool {
-        match self.row_at(tree, i) {
-            Row::Parent => false,
-            Row::Node(id) => self.hide && is_hidden_name(&tree[id]),
-        }
-    }
-
-    fn selected_at(&self, tree: &Tree, i: usize) -> bool {
-        match self.row_at(tree, i) {
-            Row::Parent => self.parent_selected,
-            Row::Node(id) => tree[id].flags().contains(Flags::SELECTED),
-        }
-    }
-
-    fn set_selected_at(&mut self, tree: &mut Tree, i: usize, on: bool) {
-        match self.row_at(tree, i) {
-            Row::Parent => self.parent_selected = on,
-            Row::Node(id) => tree.set_selected(id, on),
-        }
-    }
-
-    /// The next visible row after `i`, or the first visible row.
-    fn next_index(&self, tree: &Tree, i: Option<usize>) -> Option<usize> {
-        let start = i.map_or(0, |i| i + 1);
-        (start..self.len(tree)).find(|&j| !self.hidden_at(tree, j))
-    }
-
-    /// The previous visible row before `i`.
-    fn prev_index(&self, tree: &Tree, i: usize) -> Option<usize> {
-        (0..i).rev().find(|&j| !self.hidden_at(tree, j))
-    }
-
-    /// The cursor row. When the remembered row has disappeared (e.g. it was
-    /// just deleted), the cursor is on the first visible row.
-    fn selected_index(&self, tree: &Tree) -> Option<usize> {
-        (0..self.len(tree))
-            .find(|&j| !self.hidden_at(tree, j) && self.selected_at(tree, j))
-            .or_else(|| self.next_index(tree, None))
-    }
-
-    /// Opens a directory: sorts it and restores its remembered cursor.
+    /// Opens a directory: lists and sorts it and restores its remembered
+    /// cursor.
     pub fn open(&mut self, tree: &mut Tree, dir: NodeId) {
         self.dir = Some(dir);
         self.has_parent = tree[dir].parent().is_some();
         self.parent_selected = false;
         self.top = None;
+        self.reload(tree);
+    }
+
+    /// Lists the open directory again after the tree changed, keeping the
+    /// sort order, the cursor (if its item still exists) and the scroll
+    /// position as far as possible.
+    pub fn reload(&mut self, tree: &mut Tree) {
+        let dir = self.dir.expect("reload without an open directory");
+        self.entries = tree.children(dir).collect();
+        self.sort_entries(tree);
+        self.rebuild(tree);
+    }
+
+    fn sort_entries(&mut self, tree: &Tree) {
         let sort = self.sort;
-        tree.sort_children(dir, |a, b| cmp_nodes(sort, a, b));
-        self.fixup(tree);
+        self.entries.sort_by(|&a, &b| cmp_nodes(tree, sort, a, b));
     }
 
-    /// Detaches from any directory (nothing to display).
-    pub fn close(&mut self) {
-        self.dir = None;
-        self.has_parent = false;
+    fn is_selected(&self, tree: &Tree, row: Row) -> bool {
+        match row {
+            Row::Parent => self.parent_selected,
+            Row::Node(id) => tree[id].flags().contains(Flags::SELECTED),
+        }
+    }
+
+    fn set_selected(&mut self, tree: &mut Tree, row: Row, on: bool) {
+        match row {
+            Row::Parent => self.parent_selected = on,
+            Row::Node(id) => tree.set_selected(id, on),
+        }
+    }
+
+    /// Recomputes the visible rows and makes exactly one of them the
+    /// cursor: the remembered one if it is visible, else the first.
+    fn rebuild(&mut self, tree: &mut Tree) {
+        self.rows.clear();
+        if self.has_parent {
+            self.rows.push(Row::Parent);
+        }
+        let hide = self.hide;
+        self.rows.extend(
+            self.entries
+                .iter()
+                .filter(|&&id| !(hide && is_hidden_name(&tree[id])))
+                .map(|&id| Row::Node(id)),
+        );
+        self.max_size = self
+            .entries
+            .iter()
+            .map(|&c| tree[c].size())
+            .max()
+            .unwrap_or(0);
+        self.max_asize = self
+            .entries
+            .iter()
+            .map(|&c| tree[c].asize())
+            .max()
+            .unwrap_or(0);
+
+        let cursor = self.rows.iter().position(|&r| self.is_selected(tree, r));
+        for &id in &self.entries {
+            tree.set_selected(id, false);
+        }
         self.parent_selected = false;
-        self.top = None;
-        self.max_size = 0;
-        self.max_asize = 0;
+        self.cursor = cursor.unwrap_or(0);
+        if let Some(&row) = self.rows.get(self.cursor) {
+            self.set_selected(tree, row, true);
+        }
+        if self.top.is_some_and(|t| t >= self.rows.len()) {
+            self.top = None;
+        }
     }
 
-    /// Ensures exactly one visible row is selected and recomputes the
-    /// largest item sizes.
-    fn fixup(&mut self, tree: &mut Tree) {
-        let mut found = false;
-        for i in 0..self.len(tree) {
-            if self.selected_at(tree, i) {
-                if self.hidden_at(tree, i) || found {
-                    self.set_selected_at(tree, i, false);
-                } else {
-                    found = true;
-                }
-            }
+    fn set_cursor(&mut self, tree: &mut Tree, index: usize) {
+        if let Some(&old) = self.rows.get(self.cursor) {
+            self.set_selected(tree, old, false);
         }
-        if !found && let Some(first) = self.next_index(tree, None) {
-            self.set_selected_at(tree, first, true);
-        }
-        let dir = self.dir.expect("fixup of an open directory");
-        let children = tree[dir].children();
-        self.max_size = children.iter().map(|&c| tree[c].size()).max().unwrap_or(0);
-        self.max_asize = children.iter().map(|&c| tree[c].asize()).max().unwrap_or(0);
+        self.cursor = index;
+        let row = self.rows[index];
+        self.set_selected(tree, row, true);
     }
 
-    /// The row `offset` visible rows away from the cursor, stopping at the
-    /// ends of the list. `None` only when there is nothing to display.
-    pub fn get(&self, tree: &Tree, offset: i64) -> Option<Row> {
-        let sel = self.selected_index(tree)?;
-        let mut i = sel;
-        if offset > 0 {
-            for _ in 0..offset {
-                match self.next_index(tree, Some(i)) {
-                    Some(n) => i = n,
-                    None => break,
-                }
-            }
-        } else {
-            for _ in 0..offset.unsigned_abs() {
-                match self.prev_index(tree, i) {
-                    Some(p) => i = p,
-                    None => break,
-                }
-            }
-        }
-        Some(self.row_at(tree, i))
+    fn clamped(&self, offset: i64) -> usize {
+        let last = self.rows.len() as i64 - 1;
+        (self.cursor as i64).saturating_add(offset).clamp(0, last) as usize
     }
 
-    pub fn selected(&self, tree: &Tree) -> Option<Row> {
-        self.get(tree, 0)
+    /// The row `offset` rows away from the cursor, stopping at the ends of
+    /// the list. `None` only when there is nothing to display.
+    pub fn get(&self, offset: i64) -> Option<Row> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        Some(self.rows[self.clamped(offset)])
     }
 
-    /// Moves the cursor to `row` if it is a visible row of this listing.
-    pub fn select(&mut self, tree: &mut Tree, row: Row) {
-        let Some(i) = self.index_of(tree, row) else {
-            return;
-        };
-        if self.hidden_at(tree, i) {
-            return;
+    pub fn selected(&self) -> Option<Row> {
+        self.get(0)
+    }
+
+    /// Moves the cursor by `offset` rows, stopping at the ends.
+    pub fn move_by(&mut self, tree: &mut Tree, offset: i64) {
+        if !self.rows.is_empty() {
+            let index = self.clamped(offset);
+            self.set_cursor(tree, index);
         }
-        if let Some(old) = self.selected_index(tree)
-            && self.selected_at(tree, old)
-        {
-            self.set_selected_at(tree, old, false);
+    }
+
+    /// Moves the cursor to the item `id` if it is a visible row.
+    pub fn select_node(&mut self, tree: &mut Tree, id: NodeId) {
+        if let Some(index) = self.rows.iter().position(|&r| r == Row::Node(id)) {
+            self.set_cursor(tree, index);
         }
-        self.set_selected_at(tree, i, true);
     }
 
     /// Updates and returns the first row shown on a screen of `rows` lines
     /// (the list area is `rows - 3` lines). The cursor always stays visible,
     /// and a list that is longer than the area fills it completely.
-    pub fn top(&mut self, tree: &Tree, hint: TopHint, rows: i32) -> Option<Row> {
-        let area = rows - 3;
+    pub fn top(&mut self, hint: TopHint, rows: i32) -> Option<Row> {
+        if self.rows.is_empty() {
+            self.top = None;
+            return None;
+        }
+        let area = i64::from(rows - 3);
         if hint == TopHint::Reset {
             self.top = None;
         }
-        let sel = self.selected_index(tree)?;
-        if self.top.is_some_and(|t| t >= self.len(tree)) {
-            self.top = None;
-        }
-
-        let mut visible = false;
-        if let Some(top) = self.top {
-            let mut t = Some(sel);
-            let mut i = area;
-            while let Some(cur) = t {
-                if i <= 0 {
-                    break;
-                }
-                i -= 1;
-                if cur == top {
-                    visible = true;
-                    break;
-                }
-                t = self.prev_index(tree, cur);
+        let cursor = self.cursor as i64;
+        let mut top = match self.top.map(|t| t as i64) {
+            Some(t) if t <= cursor && cursor - t < area => t,
+            _ => {
+                let back = match hint {
+                    TopHint::Up => 0,
+                    TopHint::Down => area - 1,
+                    TopHint::Keep | TopHint::Reset => area / 2,
+                };
+                (cursor - back.max(0)).max(0)
             }
+        };
+        // A list that does not reach the bottom of the area is scrolled back
+        // to fill it.
+        let len = self.rows.len() as i64;
+        if len - top < area {
+            top = (len - area).max(0);
         }
-        if !visible {
-            let back = match hint {
-                TopHint::Up => 0,
-                TopHint::Down => area - 1,
-                TopHint::Keep | TopHint::Reset => area / 2,
-            };
-            let mut t = sel;
-            for _ in 0..back.max(0) {
-                match self.prev_index(tree, t) {
-                    Some(p) => t = p,
-                    None => break,
-                }
-            }
-            self.top = Some(t);
-        }
-
-        // Count the rows from top to the end of the list; if they do not fill
-        // the area, scroll back to fill it.
-        let top = self.top.expect("set above");
-        let mut free = area;
-        let mut t = Some(top);
-        while let Some(cur) = t {
-            if free <= 0 {
-                break;
-            }
-            free -= 1;
-            t = self.next_index(tree, Some(cur));
-        }
-        let mut new_top = top;
-        while free > 0 {
-            match self.prev_index(tree, new_top) {
-                Some(p) => new_top = p,
-                None => break,
-            }
-            free -= 1;
-        }
-        self.top = Some(new_top);
-        Some(self.row_at(tree, new_top))
+        self.top = Some(top as usize);
+        Some(self.rows[top as usize])
     }
 
-    /// The visible rows from the current top, at most `count` of them.
-    pub fn visible_rows(&self, tree: &Tree, count: usize) -> Vec<Row> {
-        let mut out = Vec::new();
-        let mut t = self.top.filter(|&t| t < self.len(tree));
-        while let Some(i) = t {
-            if out.len() >= count {
-                break;
-            }
-            out.push(self.row_at(tree, i));
-            t = self.next_index(tree, Some(i));
+    /// The rows on screen: at most `count` rows from the current top.
+    pub fn visible_rows(&self, count: usize) -> &[Row] {
+        match self.top {
+            Some(top) => &self.rows[top..self.rows.len().min(top + count)],
+            None => &[],
         }
-        out
     }
 
-    /// Changes the sort order and re-sorts the open directory.
+    /// Changes the sort order; the cursor stays on its item.
     pub fn set_sort(&mut self, tree: &mut Tree, sort: Sort, rows: i32) {
         self.sort = sort;
-        if let Some(dir) = self.dir {
-            tree.sort_children(dir, |a, b| cmp_nodes(sort, a, b));
-            self.top(tree, TopHint::Reset, rows);
+        if self.dir.is_some() {
+            self.sort_entries(tree);
+            self.rebuild(tree);
+            self.top(TopHint::Reset, rows);
         }
     }
 
@@ -377,8 +322,8 @@ impl DirList {
     pub fn set_hide(&mut self, tree: &mut Tree, hide: bool, rows: i32) {
         self.hide = hide;
         if self.dir.is_some() {
-            self.fixup(tree);
-            self.top(tree, TopHint::Keep, rows);
+            self.rebuild(tree);
+            self.top(TopHint::Keep, rows);
         }
     }
 }
@@ -392,7 +337,7 @@ mod tests {
         t.insert(
             Attach::Child(parent),
             NewNode {
-                name: name.as_bytes().to_vec(),
+                name: name.as_bytes().into(),
                 flags: if dir { Flags::DIR } else { Flags::FILE },
                 size,
                 asize: size,
@@ -402,11 +347,11 @@ mod tests {
     }
 
     fn tree_with(names: &[(&str, u64)]) -> (Tree, NodeId, NodeId) {
-        let mut t = Tree::new();
+        let mut t = Tree::new(true);
         let root = t.insert(
             Attach::Root,
             NewNode {
-                name: b"/r".to_vec(),
+                name: b"/r".as_slice().into(),
                 flags: Flags::DIR,
                 ..NewNode::default()
             },
@@ -431,19 +376,21 @@ mod tests {
         names(t, &[row.unwrap()]).remove(0)
     }
 
+    fn flagged(t: &Tree, dir: NodeId) -> usize {
+        t.children(dir)
+            .filter(|&c| t[c].flags().contains(Flags::SELECTED))
+            .count()
+    }
+
     #[test]
     fn default_sort_is_size_descending_with_tie_breaks() {
         let (mut t, _, d) = tree_with(&[("b", 10), ("a", 10), ("c", 30), ("z", 1)]);
         let mut l = DirList::default();
         l.open(&mut t, d);
-        l.top(&t, TopHint::Reset, 20);
-        assert_eq!(
-            names(&t, &l.visible_rows(&t, 10)),
-            ["..", "c", "b", "a", "z"]
-        );
-        // The first real item is selected when nothing was remembered:
-        // `..` comes first.
-        assert_eq!(name_of(&t, l.selected(&t)), "..");
+        l.top(TopHint::Reset, 20);
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "c", "b", "a", "z"]);
+        // Without a remembered cursor, the first row (`..`) is selected.
+        assert_eq!(name_of(&t, l.selected()), "..");
     }
 
     #[test]
@@ -458,10 +405,10 @@ mod tests {
             dirs_first: true,
         };
         l.set_sort(&mut t, sort, 20);
-        assert_eq!(names(&t, &l.visible_rows(&t, 10)), ["..", "zdir", "a", "b"]);
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "zdir", "a", "b"]);
         l.set_sort(&mut t, Sort { desc: true, ..sort }, 20);
         // Directories stay first even in descending order.
-        assert_eq!(names(&t, &l.visible_rows(&t, 10)), ["..", "zdir", "b", "a"]);
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "zdir", "b", "a"]);
     }
 
     #[test]
@@ -471,7 +418,7 @@ mod tests {
             t.insert(
                 Attach::Child(d),
                 NewNode {
-                    name: n.as_bytes().to_vec(),
+                    name: n.as_bytes().into(),
                     flags: Flags::FILE,
                     ext: Some(Ext {
                         mtime: m,
@@ -483,19 +430,30 @@ mod tests {
         }
         let mut l = DirList::default();
         l.open(&mut t, d);
-        l.set_sort(
-            &mut t,
-            Sort {
-                col: SortCol::Mtime,
-                desc: true,
-                dirs_first: false,
-            },
-            20,
-        );
-        assert_eq!(
-            names(&t, &l.visible_rows(&t, 10)),
-            ["..", "new", "mid", "old"]
-        );
+        let sort = Sort {
+            col: SortCol::Mtime,
+            desc: true,
+            dirs_first: false,
+        };
+        l.set_sort(&mut t, sort, 20);
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "new", "mid", "old"]);
+    }
+
+    #[test]
+    fn sorting_keeps_the_cursor_on_its_item() {
+        let (mut t, _, d) = tree_with(&[("a", 1), ("b", 2), ("c", 3)]);
+        let mut l = DirList::default();
+        l.open(&mut t, d);
+        l.move_by(&mut t, 1);
+        assert_eq!(name_of(&t, l.selected()), "c");
+        let sort = Sort {
+            col: SortCol::Name,
+            desc: false,
+            dirs_first: false,
+        };
+        l.set_sort(&mut t, sort, 20);
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "a", "b", "c"]);
+        assert_eq!(name_of(&t, l.selected()), "c");
     }
 
     #[test]
@@ -503,14 +461,16 @@ mod tests {
         let (mut t, _, d) = tree_with(&[(".hidden", 100), ("file~", 50), ("plain", 10)]);
         let mut l = DirList::default();
         l.open(&mut t, d);
-        let row = l.get(&t, 1).unwrap();
-        l.select(&mut t, row);
-        assert_eq!(name_of(&t, l.selected(&t)), ".hidden");
+        l.move_by(&mut t, 1);
+        assert_eq!(name_of(&t, l.selected()), ".hidden");
         l.set_hide(&mut t, true, 20);
-        assert_eq!(names(&t, &l.visible_rows(&t, 10)), ["..", "plain"]);
-        assert_eq!(name_of(&t, l.selected(&t)), "..");
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "plain"]);
+        assert_eq!(name_of(&t, l.selected()), "..");
+        // The hidden item no longer holds the remembered cursor.
+        assert_eq!(flagged(&t, d), 0);
         l.set_hide(&mut t, false, 20);
-        assert_eq!(l.visible_rows(&t, 10).len(), 4);
+        assert_eq!(l.visible_rows(10).len(), 4);
+        assert_eq!(name_of(&t, l.selected()), "..");
     }
 
     #[test]
@@ -518,12 +478,12 @@ mod tests {
         let (mut t, root, d) = tree_with(&[("x", 3), ("y", 2)]);
         let mut l = DirList::default();
         l.open(&mut t, d);
-        let row = l.get(&t, 2).unwrap();
-        l.select(&mut t, row);
-        assert_eq!(name_of(&t, l.selected(&t)), "y");
+        l.move_by(&mut t, 2);
+        assert_eq!(name_of(&t, l.selected()), "y");
         l.open(&mut t, root);
         l.open(&mut t, d);
-        assert_eq!(name_of(&t, l.selected(&t)), "y");
+        assert_eq!(name_of(&t, l.selected()), "y");
+        assert_eq!(flagged(&t, d), 1);
     }
 
     #[test]
@@ -531,8 +491,32 @@ mod tests {
         let (mut t, _, d) = tree_with(&[("a", 3), ("b", 2), ("c", 1)]);
         let mut l = DirList::default();
         l.open(&mut t, d);
-        assert_eq!(name_of(&t, l.get(&t, 100)), "c");
-        assert_eq!(name_of(&t, l.get(&t, -5)), "..");
+        assert_eq!(name_of(&t, l.get(100)), "c");
+        assert_eq!(name_of(&t, l.get(i64::MIN)), "..");
+        l.move_by(&mut t, i64::MAX);
+        assert_eq!(name_of(&t, l.selected()), "c");
+    }
+
+    #[test]
+    fn reload_after_removal_falls_back_to_the_first_row() {
+        let (mut t, _, d) = tree_with(&[("a", 3), ("b", 2), ("c", 1)]);
+        let mut l = DirList::default();
+        l.open(&mut t, d);
+        l.move_by(&mut t, 2);
+        let Some(Row::Node(b)) = l.selected() else {
+            panic!("b is selected")
+        };
+        t.remove_subtree(b);
+        l.reload(&mut t);
+        l.top(TopHint::Keep, 20);
+        assert_eq!(names(&t, l.visible_rows(10)), ["..", "a", "c"]);
+        assert_eq!(name_of(&t, l.selected()), "..");
+        let Some(Row::Node(c)) = l.get(2) else {
+            panic!("c is listed")
+        };
+        l.select_node(&mut t, c);
+        assert_eq!(name_of(&t, l.selected()), "c");
+        assert_eq!(flagged(&t, d), 1);
     }
 
     #[test]
@@ -543,37 +527,52 @@ mod tests {
         let mut l = DirList::default();
         l.open(&mut t, d);
         let rows = 13; // 10 list lines
-        assert_eq!(l.top(&t, TopHint::Reset, rows), Some(Row::Parent));
+        assert_eq!(l.top(TopHint::Reset, rows), Some(Row::Parent));
 
         // Moving down past the bottom scrolls so the cursor is the last line.
         for _ in 0..12 {
-            let next = l.get(&t, 1).unwrap();
-            l.select(&mut t, next);
-            l.top(&t, TopHint::Down, rows);
+            l.move_by(&mut t, 1);
+            l.top(TopHint::Down, rows);
         }
-        let shown = names(&t, &l.visible_rows(&t, 10));
+        let shown = names(&t, l.visible_rows(10));
         assert_eq!(shown.first().unwrap(), "f02");
         assert_eq!(shown.last().unwrap(), "f11");
 
         // Jumping to the end shows the last 10 rows.
-        let last = l.get(&t, 1 << 30).unwrap();
-        l.select(&mut t, last);
-        l.top(&t, TopHint::Down, rows);
-        let shown = names(&t, &l.visible_rows(&t, 10));
+        l.move_by(&mut t, 1 << 30);
+        l.top(TopHint::Down, rows);
+        let shown = names(&t, l.visible_rows(10));
         assert_eq!(shown.first().unwrap(), "f20");
         assert_eq!(shown.last().unwrap(), "f29");
 
         // Moving up past the top scrolls so the cursor is the first line.
         for _ in 0..10 {
-            let prev = l.get(&t, -1).unwrap();
-            l.select(&mut t, prev);
-            l.top(&t, TopHint::Up, rows);
+            l.move_by(&mut t, -1);
+            l.top(TopHint::Up, rows);
         }
-        assert_eq!(names(&t, &l.visible_rows(&t, 10))[0], "f19");
+        assert_eq!(names(&t, l.visible_rows(10))[0], "f19");
 
         // A reset centers the cursor.
-        l.top(&t, TopHint::Reset, rows);
-        assert_eq!(names(&t, &l.visible_rows(&t, 10))[0], "f14");
+        l.top(TopHint::Reset, rows);
+        assert_eq!(names(&t, l.visible_rows(10))[0], "f14");
+    }
+
+    #[test]
+    fn large_directories_page_through_all_rows() {
+        let (mut t, _, d) = tree_with(&[]);
+        for i in 0..200_000u64 {
+            add(&mut t, d, &format!("f{i:06}"), 1_000_000 - i, false);
+        }
+        let mut l = DirList::default();
+        l.open(&mut t, d);
+        let rows = 50;
+        for _ in 0..1000 {
+            l.move_by(&mut t, 47);
+            l.top(TopHint::Down, rows);
+        }
+        assert_eq!(name_of(&t, l.selected()), "f046999");
+        assert_eq!(names(&t, l.visible_rows(47)).last().unwrap(), "f046999");
+        assert_eq!(flagged(&t, d), 1);
     }
 
     #[test]
@@ -581,11 +580,11 @@ mod tests {
         let (mut t, root, d) = tree_with(&[]);
         let mut l = DirList::default();
         l.open(&mut t, root);
-        assert_eq!(names(&t, &l.visible_rows(&t, 10)), Vec::<String>::new());
-        l.top(&t, TopHint::Reset, 20);
-        assert_eq!(names(&t, &l.visible_rows(&t, 10)), ["d"]);
+        assert!(l.visible_rows(10).is_empty());
+        l.top(TopHint::Reset, 20);
+        assert_eq!(names(&t, l.visible_rows(10)), ["d"]);
         l.open(&mut t, d);
-        l.top(&t, TopHint::Reset, 20);
-        assert_eq!(names(&t, &l.visible_rows(&t, 10)), [".."]);
+        l.top(TopHint::Reset, 20);
+        assert_eq!(names(&t, l.visible_rows(10)), [".."]);
     }
 }

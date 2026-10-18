@@ -52,6 +52,7 @@ Runs on Linux, macOS and FreeBSD.
 | `--exclude PATTERN` | Exclude items whose path matches the shell pattern. Matched against the full path and every trailing part of it, so `node_modules` excludes all directories of that name. May be repeated. |
 | `-X FILE`, `--exclude-from FILE` | Exclude patterns from a file, one per line. |
 | `--exclude-caches` | Exclude directories containing a valid `CACHEDIR.TAG`. |
+| `-t N`, `--threads N` | Read directories with N threads (default: one per CPU). Results and exports are identical for any number of threads. |
 | `-L`, `--follow-symlinks` | Count the targets of symbolic links to files (links to directories are not followed). |
 | `--exclude-kernfs` | (Linux) Exclude pseudo filesystems: binfmt, bpf, cgroup, cgroup2, debugfs, devpts, proc, pstore, securityfs, selinuxfs, sysfs, tracefs. |
 | `--exclude-firmlinks` | (macOS) Exclude firmlinks. |

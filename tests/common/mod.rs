@@ -27,12 +27,14 @@ impl Tui {
     }
 
     pub fn spawn_env(args: &[&str], cwd: &Path, rows: u16, cols: u16, env: &[(&str, &str)]) -> Tui {
-        Tui::spawn_program(BIN, args, cwd, rows, cols, env)
+        // Few scanning threads: the test machines are shared.
+        let args = [&["-t2"], args].concat();
+        Tui::spawn_program(BIN, &args, cwd, rows, cols, env)
     }
 
     /// Runs a shell command line (e.g. a pipeline) in the terminal.
     pub fn spawn_shell(line: &str, cwd: &Path, rows: u16, cols: u16) -> Tui {
-        let line = line.replace("fastdu", BIN);
+        let line = line.replace("fastdu", &format!("{BIN} -t2"));
         Tui::spawn_program("/bin/sh", &["-c", &line], cwd, rows, cols, &[])
     }
 

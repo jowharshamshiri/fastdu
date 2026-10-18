@@ -13,7 +13,8 @@ pub struct Exporter<W: Write> {
     extended: bool,
     /// Device of every open directory, outermost first.
     devs: Vec<u64>,
-    items: u64,
+    /// The header has been written.
+    started: bool,
     closed: bool,
 }
 
@@ -24,19 +25,15 @@ impl<W: Write> Exporter<W> {
             out,
             extended,
             devs: Vec::new(),
-            items: 0,
+            started: false,
             closed: false,
         }
     }
 
-    /// Number of items written so far.
-    pub fn items(&self) -> u64 {
-        self.items
-    }
-
-    pub fn item(&mut self, item: &Item<'_>) -> io::Result<()> {
+    pub fn item(&mut self, item: &Item) -> io::Result<()> {
         assert!(!self.closed, "item after the root directory was closed");
-        if self.items == 0 {
+        if !self.started {
+            self.started = true;
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -45,7 +42,6 @@ impl<W: Write> Exporter<W> {
                 "[1,1,{{\"progname\":\"{PROGRAM}\",\"progver\":\"{VERSION}\",\"timestamp\":{timestamp}}}"
             )?;
         }
-        self.items += 1;
         self.out.write_all(b",\n")?;
         let is_dir = item.flags.contains(Flags::DIR);
         if is_dir {
@@ -79,10 +75,10 @@ impl<W: Write> Exporter<W> {
         Ok(self.out)
     }
 
-    fn write_info(&mut self, item: &Item<'_>) -> io::Result<()> {
+    fn write_info(&mut self, item: &Item) -> io::Result<()> {
         let out = &mut self.out;
         out.write_all(b"{\"name\":\"")?;
-        write_escaped(out, item.name)?;
+        write_escaped(out, &item.name)?;
         out.write_all(b"\"")?;
         if item.asize != 0 {
             write!(out, ",\"asize\":{}", item.asize)?;
@@ -157,9 +153,9 @@ mod tests {
     use super::*;
     use crate::model::Ext;
 
-    fn item(name: &'static [u8], flags: Flags) -> Item<'static> {
+    fn item(name: &[u8], flags: Flags) -> Item {
         Item {
-            name,
+            name: name.into(),
             flags,
             size: 0,
             asize: 0,
@@ -202,7 +198,6 @@ mod tests {
         e.item(&item(b"bad", Flags::ERR)).unwrap();
         e.item(&item(b"x", Flags::EXL)).unwrap();
         e.leave().unwrap();
-        assert_eq!(e.items(), 6);
         let out = e.into_inner().unwrap();
         assert!(out.starts_with(b"[1,1,{\"progname\":\"fastdu\",\"progver\":\""));
         assert_eq!(

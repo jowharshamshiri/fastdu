@@ -7,7 +7,7 @@
 
 use std::io::{self, Read};
 
-use super::{Flow, Host, Item, Outcome, Progress};
+use super::{Cancel, Item, Outcome, Output, output_error};
 use crate::errors::strerror;
 use crate::model::{Ext, Flags};
 
@@ -16,7 +16,6 @@ const BUF_SIZE: usize = 64 * 1024;
 enum Stop {
     Aborted,
     Failed(String),
-    Ui(io::Error),
 }
 
 type Res<T> = Result<T, Stop>;
@@ -29,15 +28,17 @@ struct Parser<'h, R> {
     eof: bool,
     line: u64,
     byte: u64,
-    host: &'h mut dyn Host,
+    out: &'h mut dyn Output,
+    cancel: &'h Cancel,
     /// Full path of the current item, for progress and error reporting.
     path: Vec<u8>,
-    items: u64,
+    last_error: Option<Vec<u8>>,
 }
 
 /// Information about one item, as read from its JSON object.
 struct Info {
     name: Option<Vec<u8>>,
+    has_ino: bool,
     flags: Flags,
     size: u64,
     asize: u64,
@@ -46,10 +47,9 @@ struct Info {
     ext: Option<Ext>,
 }
 
-/// Reads an export from `input` and reports its items to `host`. `source` is
-/// the file name shown until the first item has been read. An `Err` means the
-/// host's user interface failed.
-pub fn import<R: Read>(input: R, source: &[u8], host: &mut dyn Host) -> io::Result<Outcome> {
+/// Reads an export from `input` and writes its items to `out`. `source` is
+/// the file name reported until the first item has been read.
+pub fn import<R: Read>(input: R, source: &[u8], cancel: &Cancel, out: &mut dyn Output) -> Outcome {
     let mut p = Parser {
         input,
         buf: vec![0; BUF_SIZE].into_boxed_slice(),
@@ -58,27 +58,27 @@ pub fn import<R: Read>(input: R, source: &[u8], host: &mut dyn Host) -> io::Resu
         eof: false,
         line: 1,
         byte: 0,
-        host,
+        out,
+        cancel,
         path: source.to_vec(),
-        items: 0,
+        last_error: None,
     };
     let result = p
         .header()
         .and_then(|()| p.items())
         .and_then(|()| p.footer());
     match result {
-        Ok(()) => Ok(Outcome::Complete),
-        Err(Stop::Aborted) => Ok(Outcome::Aborted),
-        Err(Stop::Failed(message)) => Ok(Outcome::Failed {
+        Ok(()) => Outcome::Complete,
+        Err(Stop::Aborted) => Outcome::Aborted,
+        Err(Stop::Failed(message)) => Outcome::Failed {
             path: p.path,
             message,
-        }),
-        Err(Stop::Ui(e)) => Err(e),
+        },
     }
 }
 
-fn output_error(e: io::Error) -> Stop {
-    Stop::Failed(format!("Output error: {}", strerror(&e)))
+fn output_failure(e: io::Error) -> Stop {
+    Stop::Failed(output_error(&e))
 }
 
 impl<R: Read> Parser<'_, R> {
@@ -98,6 +98,9 @@ impl<R: Read> Parser<'_, R> {
                 self.len -= self.pos;
                 self.pos = 0;
             }
+            // Reading may block for a long time (a pipe); pass on what has
+            // been delivered so far.
+            self.out.flush(&self.path, self.last_error.as_deref());
             let r = match self.input.read(&mut self.buf[self.len..]) {
                 Ok(r) => r,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -421,6 +424,7 @@ impl<R: Read> Parser<'_, R> {
         self.con(1);
         let mut info = Info {
             name: None,
+            has_ino: false,
             flags: if is_dir { Flags::DIR } else { Flags::FILE },
             size: 0,
             asize: 0,
@@ -441,7 +445,10 @@ impl<R: Read> Parser<'_, R> {
                 b"asize" => info.asize = self.uint(i64::MAX as u64)?,
                 b"dsize" => info.size = self.uint(i64::MAX as u64)?,
                 b"dev" => info.dev = self.uint(u64::MAX)?,
-                b"ino" => info.ino = self.uint(u64::MAX)?,
+                b"ino" => {
+                    info.ino = self.uint(u64::MAX)?;
+                    info.has_ino = true;
+                }
                 b"uid" => {
                     let v = self.uint(i32::MAX as u64)?;
                     info.ext.get_or_insert_default().uid = v as u32;
@@ -500,25 +507,22 @@ impl<R: Read> Parser<'_, R> {
         if info.name.as_ref().is_none_or(Vec::is_empty) {
             return self.err("No name field present in item information object");
         }
-        Ok(info)
-    }
-
-    fn tick(&mut self) -> Res<()> {
-        let progress = Progress {
-            current: &self.path,
-            last_error: None,
-        };
-        match self.host.tick(&progress) {
-            Ok(Flow::Continue) => Ok(()),
-            Ok(Flow::Abort) => Err(Stop::Aborted),
-            Err(e) => Err(Stop::Ui(e)),
+        // Hard links are identified by device and inode; without the inode,
+        // unrelated files would be counted as one.
+        if info.flags.contains(Flags::HLNKC) && !info.has_ino {
+            return self.err("No inode number for hard link");
         }
+        Ok(info)
     }
 
     /// Reads the top-level directory and everything in it.
     fn items(&mut self) -> Res<()> {
         // (device, length of `path` before entering) of each open directory.
         let mut open: Vec<(u64, usize)> = Vec::new();
+        // After a file, `path` keeps naming it (it is the position reported
+        // while waiting for input) until the next item or the end of its
+        // directory; this is the length to cut it back to.
+        let mut after_file: Option<usize> = None;
         loop {
             let is_dir = self.peek()? == Some(b'[');
             if is_dir {
@@ -528,17 +532,26 @@ impl<R: Read> Parser<'_, R> {
             let parent_dev = open.last().map_or(0, |&(dev, _)| dev);
             let info = self.info(is_dir, parent_dev)?;
             let name = info.name.expect("checked by info()");
+            if let Some(len) = after_file.take() {
+                self.path.truncate(len);
+            }
             let before = self.path.len();
             if open.is_empty() {
-                self.path = name.clone();
+                self.path.clone_from(&name);
             } else {
                 if self.path != b"/" {
                     self.path.push(b'/');
                 }
                 self.path.extend_from_slice(&name);
             }
+            if self.cancel.is_cancelled() {
+                return Err(Stop::Aborted);
+            }
+            if info.flags.contains(Flags::ERR) {
+                self.last_error = Some(self.path.clone());
+            }
             let item = Item {
-                name: &name,
+                name: name.into_boxed_slice(),
                 flags: info.flags,
                 size: info.size,
                 asize: info.asize,
@@ -546,15 +559,12 @@ impl<R: Read> Parser<'_, R> {
                 dev: info.dev,
                 ext: info.ext,
             };
-            self.host.item(&item).map_err(output_error)?;
-            self.items += 1;
-            if self.items.is_multiple_of(32) {
-                self.tick()?;
-            }
+            self.out.item(item).map_err(output_failure)?;
+            self.out.progress(&self.path, self.last_error.as_deref());
             if is_dir {
                 open.push((info.dev, before));
             } else {
-                self.path.truncate(before);
+                after_file = Some(before);
             }
 
             // Close finished directories until the next item starts.
@@ -567,9 +577,14 @@ impl<R: Read> Parser<'_, R> {
                     Some(b']') => {
                         self.con(1);
                         self.cons()?;
-                        self.host.leave().map_err(output_error)?;
+                        if open.len() == 1 {
+                            // Report the final position before closing the root.
+                            self.out.flush(&self.path, self.last_error.as_deref());
+                        }
+                        self.out.leave().map_err(output_failure)?;
                         open.pop();
                         if !open.is_empty() {
+                            after_file = None;
                             self.path.truncate(before);
                         }
                     }
@@ -606,12 +621,16 @@ mod tests {
     struct Recorder {
         events: Vec<String>,
         items: Vec<Recorded>,
+        /// Every progress report, (current, last error), when recorded.
+        progress: Vec<(String, Option<String>)>,
+        keep_progress: bool,
+        progress_calls: u64,
     }
 
-    impl Host for Recorder {
-        fn item(&mut self, item: &Item<'_>) -> io::Result<()> {
+    impl Output for Recorder {
+        fn item(&mut self, item: Item) -> io::Result<()> {
             self.events
-                .push(format!("+{}", String::from_utf8_lossy(item.name)));
+                .push(format!("+{}", String::from_utf8_lossy(&item.name)));
             self.items.push((
                 item.name.to_vec(),
                 item.flags,
@@ -627,14 +646,19 @@ mod tests {
             self.events.push("-".to_owned());
             Ok(())
         }
-        fn tick(&mut self, _: &Progress<'_>) -> io::Result<Flow> {
-            Ok(Flow::Continue)
+        fn progress(&mut self, current: &[u8], last_error: Option<&[u8]>) {
+            self.progress_calls += 1;
+            if self.keep_progress {
+                let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                self.progress.push((text(current), last_error.map(text)));
+            }
         }
+        fn flush(&mut self, _: &[u8], _: Option<&[u8]>) {}
     }
 
     fn run(input: &[u8]) -> (Outcome, Recorder) {
         let mut rec = Recorder::default();
-        let outcome = import(input, b"file.json", &mut rec).unwrap();
+        let outcome = import(input, b"file.json", &Cancel::new(), &mut rec);
         (outcome, rec)
     }
 
@@ -683,6 +707,53 @@ mod tests {
         assert_eq!(rec.items[3].1, Flags::DIR | Flags::ERR);
         assert_eq!(rec.items[4].1, Flags::NONE);
         assert_eq!(rec.items[5].1, Flags::EXL);
+    }
+
+    #[test]
+    fn hard_links_need_an_inode_number() {
+        assert_eq!(
+            failure(b"[1,0,{},[{\"name\":\"/r\"},{\"name\":\"h\",\"hlnkc\":true}]]"),
+            "Line 1 byte 48: No inode number for hard link"
+        );
+        let (outcome, _) =
+            run(b"[1,0,{},[{\"name\":\"/r\"},{\"name\":\"h\",\"hlnkc\":true,\"ino\":0}]]");
+        assert_eq!(outcome, Outcome::Complete);
+    }
+
+    #[test]
+    fn progress_reports_paths_and_errors() {
+        let mut rec = Recorder {
+            keep_progress: true,
+            ..Recorder::default()
+        };
+        let input = b"[1,0,{},[{\"name\":\"/r\"},[{\"name\":\"d\"},\
+            {\"name\":\"bad\",\"read_error\":true}],{\"name\":\"ok\"}]]";
+        import(&input[..], b"-", &Cancel::new(), &mut rec);
+        let p = |c: &str, e: Option<&str>| (c.to_owned(), e.map(str::to_owned));
+        assert_eq!(
+            rec.progress,
+            [
+                p("/r", None),
+                p("/r/d", None),
+                p("/r/d/bad", Some("/r/d/bad")),
+                p("/r/ok", Some("/r/d/bad")),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_import_stops() {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let mut rec = Recorder::default();
+        let outcome = import(
+            &b"[1,0,{},[{\"name\":\"/r\"}]]"[..],
+            b"-",
+            &cancel,
+            &mut rec,
+        );
+        assert_eq!(outcome, Outcome::Aborted);
+        assert!(rec.items.is_empty());
     }
 
     #[test]
@@ -809,6 +880,7 @@ mod tests {
         let (outcome, rec) = run(&input);
         assert_eq!(outcome, Outcome::Complete);
         assert_eq!(rec.items.len(), depth + 1);
+        assert_eq!(rec.progress_calls, depth as u64 + 1);
     }
 
     #[test]
@@ -826,7 +898,7 @@ mod tests {
             }
         }
         let mut rec = Recorder::default();
-        let outcome = import(Slow(input.as_bytes()), b"-", &mut rec).unwrap();
+        let outcome = import(Slow(input.as_bytes()), b"-", &Cancel::new(), &mut rec);
         assert_eq!(outcome, Outcome::Complete);
         assert_eq!(rec.items[1].0, format!("{long}é").into_bytes());
     }

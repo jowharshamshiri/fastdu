@@ -84,7 +84,7 @@ fn flag_char(node: &Node) -> char {
         'H'
     } else if !f.intersects(Flags::FILE | Flags::DIR) {
         '@'
-    } else if node.is_dir() && node.children().is_empty() {
+    } else if node.is_dir() && !node.has_children() {
         'e'
     } else {
         ' '
@@ -137,7 +137,7 @@ impl Browser {
         if self.message.take().is_some() {
             return Action::None;
         }
-        let sel = self.list.selected(tree);
+        let sel = self.list.selected();
         let links = match sel {
             Some(Row::Node(id)) => tree.other_links(id).len(),
             _ => 0,
@@ -148,7 +148,7 @@ impl Browser {
             self.browse_key(tree, key, rows, opts, sel)
         };
 
-        let sel = self.list.selected(tree);
+        let sel = self.list.selected();
         match sel {
             Some(Row::Node(id)) if self.info.show => {
                 if tree.other_links(id).is_empty() {
@@ -197,10 +197,8 @@ impl Browser {
     }
 
     fn move_cursor(&mut self, tree: &mut Tree, offset: i64, hint: TopHint, rows: i32) {
-        if let Some(row) = self.list.get(tree, offset) {
-            self.list.select(tree, row);
-        }
-        self.list.top(tree, hint, rows);
+        self.list.move_by(tree, offset);
+        self.list.top(hint, rows);
         self.info.start = 0;
     }
 
@@ -217,10 +215,8 @@ impl Browser {
             Key::Up | Key::Char('k') => self.move_cursor(tree, -1, TopHint::Up, rows),
             Key::Down | Key::Char('j') => self.move_cursor(tree, 1, TopHint::Down, rows),
             Key::Home => {
-                if let Some(first) = self.list.get(tree, i64::MIN / 2) {
-                    self.list.select(tree, first);
-                }
-                self.list.top(tree, TopHint::Keep, rows);
+                self.list.move_by(tree, i64::MIN);
+                self.list.top(TopHint::Keep, rows);
                 self.info.start = 0;
             }
             Key::End => self.move_cursor(tree, 1 << 30, TopHint::Down, rows),
@@ -282,14 +278,14 @@ impl Browser {
                 };
                 if let Some(t) = target {
                     self.list.open(tree, t);
-                    self.list.top(tree, TopHint::Reset, rows);
+                    self.list.top(TopHint::Reset, rows);
                 }
                 self.info.show = false;
             }
             Key::Left | Key::Backspace | Key::Char('h') | Key::Char('<') => {
                 if let Some(parent) = self.list.dir().and_then(|d| tree[d].parent()) {
                     self.list.open(tree, parent);
-                    self.list.top(tree, TopHint::Reset, rows);
+                    self.list.top(TopHint::Reset, rows);
                 }
                 self.info.show = false;
             }
@@ -346,9 +342,9 @@ impl Browser {
                     return Action::None;
                 };
                 self.info.show = false;
-                let mut next = self.list.get(tree, 1);
+                let mut next = self.list.get(1);
                 if next == sel {
-                    next = self.list.get(tree, -1);
+                    next = self.list.get(-1);
                 }
                 let next = match next {
                     Some(Row::Node(id)) if id != target => Some(id),
@@ -377,7 +373,7 @@ impl Browser {
     /// Draws the browser on the whole screen.
     pub fn draw(&mut self, s: &mut Screen, tree: &Tree, opts: &ViewOptions) {
         let (rows, cols) = (s.rows(), s.cols());
-        let sel = self.list.selected(tree);
+        let sel = self.list.selected();
 
         s.set(Role::Hd);
         s.hline(0, 0, ' ', cols);
@@ -429,14 +425,10 @@ impl Browser {
             return;
         }
 
-        self.list.top(tree, TopHint::Keep, rows);
+        self.list.top(TopHint::Keep, rows);
         let mut cursor_row = 0;
-        for (i, row) in self
-            .list
-            .visible_rows(tree, (rows - 3).max(0) as usize)
-            .into_iter()
-            .enumerate()
-        {
+        let on_screen = self.list.visible_rows((rows - 3).max(0) as usize).to_vec();
+        for (i, row) in on_screen.into_iter().enumerate() {
             let selected = Some(row) == sel;
             self.draw_row(s, tree, opts, row, 2 + i as i32, selected);
             if selected {
@@ -557,10 +549,10 @@ impl Browser {
             s.mv(line, x);
             x += 27;
             // `..` shows the open directory's own (latest) mtime.
-            let ext = match node {
-                Some(n) => n.ext(),
-                None => tree[dir].ext(),
-            };
+            let ext = tree.ext(match row {
+                Row::Parent => dir,
+                Row::Node(id) => id,
+            });
             match ext.map(|e| fmt_mtime(e.mtime)) {
                 Some(Some(text)) => {
                     s.set(Role::Num.selected(selected));
@@ -598,7 +590,7 @@ impl Browser {
             s.bold(true);
             s.waddstr(2, 3, "Name:");
             s.waddstr(3, 3, "Path:");
-            match node.ext() {
+            match tree.ext(id) {
                 None => s.waddstr(4, 3, "Type:"),
                 Some(_) => {
                     s.waddstr(4, 3, "Mode:");
@@ -614,7 +606,7 @@ impl Browser {
             s.waddstr(2, 9, &crop(&display_bytes(node.name()), 49));
             let parent = node.parent().expect("info is shown for listed items");
             s.waddstr(3, 9, &crop(&display_bytes(&tree.path_of(parent)), 49));
-            match node.ext() {
+            match tree.ext(id) {
                 None => {
                     let kind = if node.is_dir() {
                         "Directory"
@@ -696,7 +688,7 @@ mod tests {
 
     fn node(name: &str, flags: Flags, size: u64) -> NewNode {
         NewNode {
-            name: name.as_bytes().to_vec(),
+            name: name.as_bytes().into(),
             flags,
             size,
             asize: size / 2,
@@ -707,7 +699,7 @@ mod tests {
     /// /data containing: big (dir, 3 files), small file, link (symlink),
     /// excluded, error dir, hard links.
     fn sample() -> (Tree, NodeId) {
-        let mut t = Tree::new();
+        let mut t = Tree::new(false);
         let root = t.insert(Attach::Root, node("/data", Flags::DIR, 0));
         let big = t.insert(Attach::Child(root), node("big", Flags::DIR, 4096));
         for i in 0..3 {
@@ -723,7 +715,7 @@ mod tests {
         let mut h = node("hl", Flags::FILE | Flags::HLNKC, 8192);
         h.ino = 9;
         t.insert(Attach::Child(root), h.clone());
-        h.name = b"hl2".to_vec();
+        h.name = b"hl2".as_slice().into();
         t.insert(Attach::Child(big), h);
         (t, root)
     }
@@ -886,19 +878,24 @@ mod tests {
         let mut b = Browser::default();
         b.open(&mut t, root);
         let o = opts();
-        let children: Vec<NodeId> = t[root].children().to_vec();
+        let by_name = |t: &Tree, name: &str| {
+            t.children(root)
+                .find(|&c| t[c].name() == name.as_bytes())
+                .unwrap()
+        };
+        // Listed by size: big, hl, small, empty, skipped, link.
         match b.key(&mut t, Key::Char('d'), 24, &o) {
             Action::Delete { target, next } => {
-                assert_eq!(target, children[0]);
-                assert_eq!(next, Some(children[1]));
+                assert_eq!(target, by_name(&t, "big"));
+                assert_eq!(next, Some(by_name(&t, "hl")));
             }
             other => panic!("{other:?}"),
         }
         b.key(&mut t, Key::End, 24, &o);
         match b.key(&mut t, Key::Char('d'), 24, &o) {
             Action::Delete { target, next } => {
-                assert_eq!(target, *children.last().unwrap());
-                assert_eq!(next, Some(children[children.len() - 2]));
+                assert_eq!(target, by_name(&t, "link"));
+                assert_eq!(next, Some(by_name(&t, "skipped")));
             }
             other => panic!("{other:?}"),
         }
@@ -959,7 +956,7 @@ mod tests {
 
     #[test]
     fn extended_info_window_and_mtime_column() {
-        let mut t = Tree::new();
+        let mut t = Tree::new(true);
         let mut r = node("/x", Flags::DIR, 0);
         r.ext = Some(Ext {
             mtime: 0,
@@ -1006,7 +1003,7 @@ mod tests {
 
     #[test]
     fn long_names_are_cropped_to_the_screen() {
-        let mut t = Tree::new();
+        let mut t = Tree::new(false);
         let root = t.insert(Attach::Root, node("/x", Flags::DIR, 0));
         let long = "a".repeat(100) + "END";
         t.insert(Attach::Child(root), node(&long, Flags::FILE, 1));
@@ -1021,7 +1018,7 @@ mod tests {
 
     #[test]
     fn nothing_to_display() {
-        let t = Tree::new();
+        let t = Tree::new(false);
         let mut b = Browser::default();
         let s = render(&mut b, &t, &opts(), 20, 60);
         assert_eq!(trimmed(&s, 19), " No items to display.");

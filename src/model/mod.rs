@@ -2,7 +2,7 @@
 
 mod tree;
 
-pub use tree::{Attach, NewNode, Node, NodeId, Tree};
+pub use tree::{Attach, Children, NewNode, Node, NodeId, Tree};
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 

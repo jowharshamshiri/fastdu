@@ -198,6 +198,18 @@ pub fn is_firmlink(path: &CStr) -> io::Result<bool> {
     }
 }
 
+/// The current soft limit on open files.
+#[allow(clippy::useless_conversion)]
+pub fn nofile_limit() -> u64 {
+    let mut lim = MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: lim is written on success.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, lim.as_mut_ptr()) };
+    assert_eq!(rc, 0, "getrlimit(RLIMIT_NOFILE) failed");
+    // SAFETY: getrlimit succeeded. rlim_t is signed on some platforms, where
+    // "unlimited" is its maximum value.
+    u64::try_from(unsafe { lim.assume_init() }.rlim_cur).unwrap_or(u64::MAX)
+}
+
 /// Raises the soft limit on open files to the hard limit, so that deep
 /// directory trees can be traversed with one descriptor per level.
 pub fn raise_nofile_limit() {

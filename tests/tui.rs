@@ -393,81 +393,61 @@ fn interrupt_and_termination_restore_the_terminal() {
     assert!(!t.alternate_screen());
 }
 
-/// Writes an export slowly through a FIFO so the import can be watched and
-/// interrupted.
-fn fifo_with_items(
-    dir: &Path,
-) -> (
-    std::path::PathBuf,
-    thread::JoinHandle<()>,
-    std::sync::mpsc::Sender<()>,
-) {
+/// Starts writing an export into a FIFO and then stalls, keeping the FIFO
+/// open until the returned sender is dropped: the import blocks waiting for
+/// more input.
+fn stalled_import(dir: &Path) -> (thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
     let fifo = dir.join("pipe");
     let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: valid path.
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let path = fifo.clone();
     let writer = thread::spawn(move || {
-        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let batch = |f: &mut fs::File, start: usize| {
-            let mut s = String::new();
-            for i in start..start + 40 {
-                s.push_str(&format!(
-                    ",\n{{\"name\":\"file{i}\",\"asize\":10,\"dsize\":4096}}"
-                ));
-            }
-            // The reader may have gone away (aborted); that is expected.
-            let _ = f.write_all(s.as_bytes());
-        };
-        let _ = f.write_all(b"[1,1,{},\n[{\"name\":\"/imported\"}");
-        batch(&mut f, 0);
-        // Wait for the test to tell us to continue, then send more items so
-        // the reader wakes up and processes pending keys.
-        while rx.recv().is_ok() {
-            batch(&mut f, 1000);
+        let mut f = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        let mut s = String::from("[1,1,{},\n[{\"name\":\"/imported\"}");
+        for i in 0..40 {
+            s.push_str(&format!(
+                ",\n{{\"name\":\"file{i}\",\"asize\":10,\"dsize\":4096}}"
+            ));
         }
+        f.write_all(s.as_bytes()).unwrap();
+        // Hold the FIFO open, sending nothing more, until the test is done.
+        let _ = rx.recv();
     });
-    (fifo, writer, tx)
-}
-
-fn feed_until(t: &Tui, more: &std::sync::mpsc::Sender<()>, done: impl Fn(&str) -> bool) {
-    for _ in 0..100 {
-        if done(&t.screen()) {
-            return;
-        }
-        more.send(()).unwrap();
-        thread::sleep(Duration::from_millis(50));
-    }
-    panic!("condition not reached; screen:\n{}", t.screen());
+    (writer, tx)
 }
 
 #[test]
-fn import_progress_and_confirmed_abort() {
+fn a_blocked_import_can_be_aborted() {
     let d = tempfile::tempdir().unwrap();
-    let (_fifo, writer, more) = fifo_with_items(d.path());
-    let mut t = Tui::spawn(&["--confirm-quit", "-f", "pipe"], d.path(), 24, 80);
+    let (writer, done) = stalled_import(d.path());
+    let mut t = Tui::spawn(&["-f", "pipe"], d.path(), 24, 80);
     t.wait_for("Loading...");
-    t.wait_for("Total items: 3");
-    t.wait_for("Press q to abort");
-    // The import only looks at the keyboard between items, and keystrokes
-    // reach the program asynchronously; keep data flowing until each key
-    // has been seen.
+    t.wait_for("Total items: 41");
+    t.wait_for("/imported/file39");
+    // The import waits for input that never comes; the interface still
+    // reacts at once.
     t.send("q");
-    feed_until(&t, &more, |s| s.contains("Press y to confirm abort"));
-    t.send("y");
-    let mut exited = false;
-    for _ in 0..100 {
-        if t.exited() {
-            exited = true;
-            break;
-        }
-        let _ = more.send(());
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(exited, "import was not aborted:\n{}", t.screen());
     assert_eq!(t.wait_exit(), 0);
-    drop(more);
+    drop(done);
+    writer.join().unwrap();
+}
+
+#[test]
+fn abort_confirmation_while_the_import_is_blocked() {
+    let d = tempfile::tempdir().unwrap();
+    let (writer, done) = stalled_import(d.path());
+    let mut t = Tui::spawn(&["--confirm-quit", "-f", "pipe"], d.path(), 24, 80);
+    t.wait_for("Total items: 41");
+    t.send("q");
+    t.wait_for("Press y to confirm abort");
+    t.send("n");
+    t.wait_for("Press q to abort");
+    t.send("q");
+    t.wait_for("Press y to confirm abort");
+    t.send("y");
+    assert_eq!(t.wait_exit(), 0);
+    drop(done);
     writer.join().unwrap();
 }
 

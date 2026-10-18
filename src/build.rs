@@ -1,9 +1,7 @@
-//! Builds a [`Tree`] from the items of a scan or import.
-
-use std::io;
+//! Builds a [`Tree`] from the item stream of a scan or import.
 
 use crate::model::{Attach, NewNode, NodeId, Tree};
-use crate::scan::{Flow, Host, Item, Outcome, Progress};
+use crate::scan::{Cancel, Event, Item, Outcome, Output};
 
 /// Turns a depth-first item stream into tree nodes.
 ///
@@ -12,9 +10,8 @@ use crate::scan::{Flow, Host, Item, Outcome, Progress};
 /// the scan completed.
 ///
 /// [`finish`]: TreeBuilder::finish
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TreeBuilder {
-    extended: bool,
     replacing: Option<NodeId>,
     root: Option<NodeId>,
     stack: Vec<NodeId>,
@@ -22,41 +19,46 @@ pub struct TreeBuilder {
 
 impl TreeBuilder {
     /// Builds the root of an empty tree.
-    pub fn new(extended: bool) -> TreeBuilder {
-        TreeBuilder {
-            extended,
-            replacing: None,
-            root: None,
-            stack: Vec::new(),
-        }
+    pub fn new() -> TreeBuilder {
+        TreeBuilder::default()
     }
 
     /// Builds a replacement for the directory `orig`.
-    pub fn replacing(orig: NodeId, extended: bool) -> TreeBuilder {
+    pub fn replacing(orig: NodeId) -> TreeBuilder {
         TreeBuilder {
             replacing: Some(orig),
-            ..TreeBuilder::new(extended)
+            ..TreeBuilder::default()
         }
     }
 
+    /// The top-level node built so far.
     pub fn root(&self) -> Option<NodeId> {
         self.root
     }
 
-    pub fn item(&mut self, tree: &mut Tree, item: &Item<'_>) -> NodeId {
+    pub fn apply(&mut self, tree: &mut Tree, event: Event) {
+        match event {
+            Event::Item(item) => {
+                self.item(tree, item);
+            }
+            Event::Leave => self.leave(),
+        }
+    }
+
+    pub fn item(&mut self, tree: &mut Tree, item: Item) -> NodeId {
         let (attach, name) = match (self.root, self.replacing) {
-            (None, None) => (Attach::Root, item.name.to_vec()),
+            (None, None) => (Attach::Root, item.name),
             // The replacement keeps the original's name; the scanned path may
             // be spelled differently after resolving symlinks.
             (None, Some(orig)) => (
                 Attach::Detached {
                     under: tree[orig].parent(),
                 },
-                tree[orig].name().to_vec(),
+                tree[orig].name().into(),
             ),
             (Some(_), _) => (
                 Attach::Child(*self.stack.last().expect("item after the root was closed")),
-                item.name.to_vec(),
+                item.name,
             ),
         };
         let id = tree.insert(
@@ -68,7 +70,7 @@ impl TreeBuilder {
                 asize: item.asize,
                 ino: item.ino,
                 dev: item.dev,
-                ext: if self.extended { item.ext } else { None },
+                ext: item.ext,
             },
         );
         if self.root.is_none() {
@@ -82,12 +84,6 @@ impl TreeBuilder {
 
     pub fn leave(&mut self) {
         self.stack.pop().expect("leave without an open directory");
-    }
-
-    /// Number of items below the root and the root's disk usage so far.
-    pub fn progress(&self, tree: &Tree) -> (u64, u64) {
-        self.root
-            .map_or((0, 0), |r| (tree[r].items(), tree[r].size()))
     }
 
     /// Completes the build. On success returns the new root (which has taken
@@ -110,35 +106,34 @@ impl TreeBuilder {
     }
 }
 
-/// Runs a producer without any user interface and returns the resulting
-/// tree. The tree is empty unless the producer completed.
-pub fn build(
+/// Runs a producer on the current thread without any user interface and
+/// returns the resulting tree, which is empty unless the producer completed.
+pub fn collect(
     extended: bool,
-    produce: impl FnOnce(&mut dyn Host) -> io::Result<Outcome>,
-) -> io::Result<(Tree, Outcome)> {
-    struct Plain {
+    produce: impl FnOnce(&Cancel, &mut dyn Output) -> Outcome,
+) -> (Tree, Outcome) {
+    struct Direct {
         tree: Tree,
         builder: TreeBuilder,
     }
-    impl Host for Plain {
-        fn item(&mut self, item: &Item<'_>) -> io::Result<()> {
+    impl Output for Direct {
+        fn item(&mut self, item: Item) -> std::io::Result<()> {
             self.builder.item(&mut self.tree, item);
             Ok(())
         }
-        fn leave(&mut self) -> io::Result<()> {
+        fn leave(&mut self) -> std::io::Result<()> {
             self.builder.leave();
             Ok(())
         }
-        fn tick(&mut self, _: &Progress<'_>) -> io::Result<Flow> {
-            Ok(Flow::Continue)
-        }
+        fn progress(&mut self, _: &[u8], _: Option<&[u8]>) {}
+        fn flush(&mut self, _: &[u8], _: Option<&[u8]>) {}
     }
-    let mut host = Plain {
-        tree: Tree::new(),
-        builder: TreeBuilder::new(extended),
+    let mut out = Direct {
+        tree: Tree::new(extended),
+        builder: TreeBuilder::new(),
     };
-    let outcome = produce(&mut host)?;
-    let Plain { mut tree, builder } = host;
+    let outcome = produce(&Cancel::new(), &mut out);
+    let Direct { mut tree, builder } = out;
     builder.finish(&mut tree, outcome == Outcome::Complete);
-    Ok((tree, outcome))
+    (tree, outcome)
 }
