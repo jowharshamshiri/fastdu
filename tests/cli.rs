@@ -1,0 +1,266 @@
+//! The non-interactive command line behavior of the binary.
+
+mod common;
+
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+
+use assert_cmd::Command as Cmd;
+use common::BIN;
+
+fn cmd() -> Cmd {
+    let mut c = Cmd::new(BIN);
+    c.env("LC_ALL", "C");
+    c
+}
+
+fn stdout_of(args: &[&str]) -> String {
+    let out = cmd().args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn version_and_help() {
+    assert_eq!(
+        stdout_of(&["-v"]),
+        format!("fastdu {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(stdout_of(&["-V"]), stdout_of(&["--version"]));
+    let help = stdout_of(&["--help"]);
+    assert!(help.starts_with("fastdu <options> <directory>\n\n"));
+    assert!(help.contains("  -o FILE                    Export scanned directory to FILE\n"));
+    assert!(help.contains("  --color SCHEME             Set color scheme (off/dark)\n"));
+    assert_eq!(help, stdout_of(&["-?"]));
+}
+
+#[test]
+fn option_errors_exit_with_status_1() {
+    cmd()
+        .arg("--frobnicate")
+        .assert()
+        .code(1)
+        .stderr("fastdu: Unknown option '--frobnicate'.\n");
+    cmd()
+        .args(["-o"])
+        .assert()
+        .code(1)
+        .stderr("fastdu: Option '-o' requires an argument.\n");
+    cmd()
+        .args(["--color", "neon"])
+        .assert()
+        .code(1)
+        .stderr("Unknown --color option: neon\n");
+    cmd()
+        .args(["-f", "/nonexistent.json"])
+        .assert()
+        .code(1)
+        .stderr("Can't open /nonexistent.json: No such file or directory\n");
+    cmd()
+        .args(["-o", "/nonexistent/dir/out.json", "."])
+        .assert()
+        .code(1)
+        .stderr("Can't open /nonexistent/dir/out.json: No such file or directory\n");
+}
+
+#[test]
+fn export_to_stdout_describes_the_tree() {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("sub")).unwrap();
+    fs::write(d.path().join("sub/f"), b"hello").unwrap();
+    let real = fs::canonicalize(d.path()).unwrap();
+    let out = stdout_of(&["-o-", d.path().to_str().unwrap()]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with(&format!(
+        "[1,1,{{\"progname\":\"fastdu\",\"progver\":\"{}\",\"timestamp\":",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(lines[1].starts_with(&format!("[{{\"name\":\"{}\",", real.display())));
+    assert!(lines[1].contains(",\"dev\":"));
+    assert!(lines[2].starts_with("[{\"name\":\"sub\",\"asize\":"));
+    assert!(lines[3].starts_with("{\"name\":\"f\",\"asize\":5,\"dsize\":"));
+    assert!(lines[3].ends_with("}]]]"));
+    assert!(!out.contains("\"uid\""));
+    // -e adds the extended fields.
+    let out = stdout_of(&["-e", "-o-", d.path().to_str().unwrap()]);
+    assert!(out.contains("\"uid\":") && out.contains("\"mode\":") && out.contains("\"mtime\":"));
+}
+
+#[test]
+fn import_to_export_conversion_is_lossless() {
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir_all(d.path().join("a/b")).unwrap();
+    fs::write(d.path().join("a/b/c"), vec![1u8; 3000]).unwrap();
+    fs::write(d.path().join("x.tmp"), b"t").unwrap();
+    let export = d.path().join("export.json");
+    cmd()
+        .args(["-e", "--exclude", "*.tmp", "-o"])
+        .arg(&export)
+        .arg(d.path())
+        .assert()
+        .success();
+    let original = fs::read(&export).unwrap();
+    // `-f file -o -` converts without any user interface.
+    let converted = cmd()
+        .args(["-e", "-f"])
+        .arg(&export)
+        .args(["-o", "-"])
+        .output()
+        .unwrap();
+    assert!(converted.status.success());
+    let body = |j: &[u8]| j[j.iter().position(|&b| b == b'\n').unwrap()..].to_vec();
+    assert_eq!(body(&original), body(&converted.stdout));
+    // Reading from standard input works the same.
+    let piped = cmd()
+        .args(["-e", "-f", "-", "-o", "-"])
+        .write_stdin(original.clone())
+        .output()
+        .unwrap();
+    assert_eq!(body(&original), body(&piped.stdout));
+}
+
+#[test]
+fn export_to_file_shows_a_status_line() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("f"), b"x").unwrap();
+    let out = cmd()
+        .arg("-o")
+        .arg(d.path().join("out.json"))
+        .arg(d.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.starts_with('\r'), "{err:?}");
+    assert!(err.ends_with(" files\n"), "{err:?}");
+    // -0 is silent.
+    let out = cmd()
+        .args(["-0", "-o"])
+        .arg(d.path().join("out.json"))
+        .arg(d.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn fatal_scan_errors() {
+    cmd()
+        .args(["-o-", "/nonexistent/path"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("Error obtaining full path: No such file or directory.\n");
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("o.json");
+    cmd()
+        .args(["-1", "-o"])
+        .arg(&out)
+        .arg("/nonexistent/path")
+        .assert()
+        .code(1)
+        .stderr("\rError obtaining full path: No such file or directory.\n");
+}
+
+#[test]
+fn import_errors_carry_positions() {
+    cmd()
+        .args(["-f", "-", "-o", "-"])
+        .write_stdin("[1,1,{},\n[{\"name\":\"/x\"},{\"name\":12}]]")
+        .assert()
+        .code(1)
+        .stderr("Line 2 byte 23: Expected string.\n");
+    cmd()
+        .args(["-f", "-", "-o", "-"])
+        .write_stdin("[2,0,{}]")
+        .assert()
+        .code(1)
+        .stderr("Line 1 byte 2: Incompatible major format version.\n");
+}
+
+#[test]
+fn browsing_requires_a_terminal() {
+    let d = tempfile::tempdir().unwrap();
+    cmd()
+        .args(["-0"])
+        .arg(d.path())
+        .write_stdin("")
+        .assert()
+        .code(1)
+        .stderr("Standard input is not a TTY. Did you mean to import a file using '-f -'?\n");
+}
+
+#[test]
+fn exclude_patterns_from_file() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("keep"), b"k").unwrap();
+    fs::write(d.path().join("drop.bin"), b"d").unwrap();
+    fs::create_dir(d.path().join("cache")).unwrap();
+    fs::write(d.path().join("cache/inner"), b"i").unwrap();
+    let patterns = d.path().join("patterns");
+    fs::write(&patterns, "*.bin\r\n\ncache\n").unwrap();
+    let out = cmd()
+        .args(["-o-", "-X"])
+        .arg(&patterns)
+        .arg(d.path())
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("{\"name\":\"drop.bin\",\"dev\":0,\"ino\":0,\"excluded\":\"pattern\"}"));
+    assert!(out.contains("{\"name\":\"cache\",\"dev\":0,\"ino\":0,\"excluded\":\"pattern\"}"));
+    assert!(!out.contains("inner"));
+    assert!(out.contains("{\"name\":\"keep\",\"asize\":1"));
+    assert!(out.contains("{\"name\":\"patterns\",\"asize\":"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn platform_options() {
+    cmd()
+        .arg("--exclude-firmlinks")
+        .assert()
+        .code(1)
+        .stderr("This feature is not supported on your platform\n");
+}
+
+/// With very few file descriptors, directories deeper than the limit cannot
+/// be opened. That is reported on each such directory, and the scan
+/// completes.
+#[test]
+fn running_out_of_descriptors_marks_directories_unreadable() {
+    let d = tempfile::tempdir().unwrap();
+    let mut path = d.path().to_path_buf();
+    for i in 0..40 {
+        path.push(format!("d{i}"));
+    }
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("leaf"), b"x").unwrap();
+
+    let mut c = Command::new(BIN);
+    c.args(["-o-"]).arg(d.path()).stdout(Stdio::piped());
+    // SAFETY: setrlimit is async-signal-safe.
+    unsafe {
+        c.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: 24,
+                rlim_max: 24,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success());
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("\"read_error\":true"), "{out}");
+    assert!(!out.contains("leaf"));
+    assert!(out.ends_with("]]"));
+}
