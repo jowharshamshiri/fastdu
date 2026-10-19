@@ -20,7 +20,7 @@ use crate::cli::PanelSide;
 use crate::errors::strerror;
 use crate::format::display_bytes;
 use crate::job::{Destination, ScanJob, ScanMsg, Source};
-use crate::model::{NodeId, NodeRef, Tree};
+use crate::model::{Flags, NodeId, NodeRef, Tree};
 use crate::scan::{Outcome, Root, ScanOptions};
 use crate::ui::ViewOptions;
 use crate::ui::browser::{Action, Browser};
@@ -693,7 +693,13 @@ impl App {
         };
         let dir = browser.list.dir().expect("a directory is open");
         if *watched != Some(tree.node_ref(dir)) {
-            watcher.focus(tree, dir)?;
+            // Directories read before they were watched are read again:
+            // changes in between were not reported.
+            for newly in watcher.focus(tree, dir)? {
+                if tree[newly].flags().contains(Flags::VERIFIED) {
+                    verifier.mark_changed(tree, newly);
+                }
+            }
             *watched = Some(tree.node_ref(dir));
         }
         // New directories are watched before they are read.

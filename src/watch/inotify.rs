@@ -127,8 +127,9 @@ impl Inotify {
         Ok(())
     }
 
-    /// Places the watches around `dir`.
-    fn place(&mut self, tree: &Tree, dir: NodeId) -> io::Result<()> {
+    /// Places the watches around `dir`; returns the directories that were
+    /// not watched before.
+    fn place(&mut self, tree: &Tree, dir: NodeId) -> io::Result<Vec<NodeId>> {
         let wanted: Vec<NodeRef> = self
             .wanted(tree, dir)
             .into_iter()
@@ -145,25 +146,28 @@ impl Inotify {
             self.remove(node)?;
         }
         self.exhausted = false;
+        let mut added = Vec::new();
         for node in wanted {
             let id = tree
                 .resolve(node)
                 .expect("wanted directories are in the tree");
-            self.add(tree, id)?;
+            if self.add(tree, id)? {
+                added.push(id);
+            }
             if self.exhausted {
                 break;
             }
         }
         self.around = Some(tree.node_ref(dir));
-        Ok(())
+        Ok(added)
     }
 
     /// Watches directory `id`, unless it is watched already or the user's
-    /// watches ran out.
-    fn add(&mut self, tree: &Tree, id: NodeId) -> io::Result<()> {
+    /// watches ran out; returns whether a watch was added.
+    fn add(&mut self, tree: &Tree, id: NodeId) -> io::Result<bool> {
         let node = tree.node_ref(id);
         if self.exhausted || self.by_node.contains_key(&node) {
-            return Ok(());
+            return Ok(false);
         }
         let path = CString::new(tree.path_of(id)).expect("paths contain no NUL");
         // SAFETY: valid descriptor and NUL-terminated path.
@@ -174,26 +178,26 @@ impl Inotify {
                 // The user's watches are used up: the rest stays unwatched.
                 Some(libc::ENOSPC) => {
                     self.exhausted = true;
-                    Ok(())
+                    Ok(false)
                 }
                 // Gone, replaced, unreadable or too deep: verification takes
                 // care of it.
                 Some(
                     libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENAMETOOLONG | libc::ELOOP,
-                ) => Ok(()),
+                ) => Ok(false),
                 _ => Err(e),
             };
         }
         self.by_wd.entry(wd).or_default().push(node);
         self.by_node.insert(node, wd);
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Backend for Inotify {
-    fn focus(&mut self, tree: &Tree, dir: NodeId) -> io::Result<()> {
+    fn focus(&mut self, tree: &Tree, dir: NodeId) -> io::Result<Vec<NodeId>> {
         if self.around == Some(tree.node_ref(dir)) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.place(tree, dir)
     }
@@ -415,5 +419,36 @@ mod tests {
         i.budget = 3;
         i.tree_changed(&tree, &[a]).unwrap();
         assert!(i.by_node.contains_key(&tree.node_ref(b)));
+    }
+
+    #[test]
+    fn moving_the_focus_reports_newly_watched_directories() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        fs::create_dir_all(p.join("a")).unwrap();
+        fs::create_dir_all(p.join("b")).unwrap();
+        let (tree, _) = collect(false, |c, o| crate::scan::scan(&p, &opts(), c, o));
+        let root = tree.root().unwrap();
+        let child = |name: &[u8]| {
+            tree.children(root)
+                .find(|&c| tree[c].name() == name)
+                .unwrap()
+        };
+        let (a, b) = (child(b"a"), child(b"b"));
+        let mut i = Inotify::start().unwrap();
+        i.budget = 1;
+        assert_eq!(i.focus(&tree, a).unwrap(), [a]);
+        // Watched already: nothing new.
+        assert_eq!(i.focus(&tree, a).unwrap(), []);
+        // Only one watch fits: `a` gives way to `b`, and back.
+        assert_eq!(i.focus(&tree, b).unwrap(), [b]);
+        assert_eq!(i.focus(&tree, a).unwrap(), [a]);
+        i.budget = 3;
+        // Around the top level, `b` is new; the others were watched.
+        let mut new = i.focus(&tree, root).unwrap();
+        new.sort();
+        let mut expected = vec![root, b];
+        expected.sort();
+        assert_eq!(new, expected);
     }
 }

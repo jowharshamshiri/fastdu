@@ -50,9 +50,10 @@ trait Backend {
     fn attach(&mut self, _tree: &Tree) -> io::Result<()> {
         Ok(())
     }
-    /// The directory on screen is `dir`.
-    fn focus(&mut self, _tree: &Tree, _dir: NodeId) -> io::Result<()> {
-        Ok(())
+    /// The directory on screen is `dir`; returns the directories watched
+    /// from now on that were not before.
+    fn focus(&mut self, _tree: &Tree, _dir: NodeId) -> io::Result<Vec<NodeId>> {
+        Ok(Vec::new())
     }
     /// Entries of the directories `dirs` were added or replaced.
     fn tree_changed(&mut self, _tree: &Tree, _dirs: &[NodeId]) -> io::Result<()> {
@@ -170,8 +171,10 @@ impl Watcher {
     }
 
     /// The directory on screen is `dir`; watchers that cannot watch
-    /// everything watch around it.
-    pub fn focus(&mut self, tree: &Tree, dir: NodeId) -> io::Result<()> {
+    /// everything watch around it. Returns the directories watched from now
+    /// on that were not before: what changed in them since they were read
+    /// was not reported.
+    pub fn focus(&mut self, tree: &Tree, dir: NodeId) -> io::Result<Vec<NodeId>> {
         self.backend.focus(tree, dir)
     }
 
