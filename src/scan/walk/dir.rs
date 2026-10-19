@@ -407,6 +407,61 @@ pub enum DirRead {
     },
 }
 
+/// A directory opened by [`DirReader::open`].
+pub enum Opened {
+    /// There is nothing to inspect.
+    Done(DirRead),
+    Listed(Listed),
+}
+
+/// A listed directory whose entries are still to be inspected; those of a
+/// large one can be inspected by several threads.
+pub struct Listed {
+    meta: Meta,
+    incomplete: bool,
+    job: Inspection,
+}
+
+impl Listed {
+    /// Number of entries.
+    pub fn len(&self) -> usize {
+        self.job.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether the entries are worth inspecting on several threads.
+    pub fn is_large(&self) -> bool {
+        self.len() > SPLIT_THRESHOLD
+    }
+
+    /// The parts of the entries that can be inspected separately.
+    pub fn chunks(&self) -> Vec<std::ops::Range<usize>> {
+        (0..self.len())
+            .step_by(CHUNK)
+            .map(|start| start..(start + CHUNK).min(self.len()))
+            .collect()
+    }
+
+    /// Room for the inspected entries, by index.
+    pub fn slots(&self) -> Vec<Option<(Item, bool)>> {
+        std::iter::repeat_with(|| None).take(self.len()).collect()
+    }
+
+    /// The reading, from the inspected entries; missing ones (inspection
+    /// was cancelled) make it incomplete.
+    pub fn finish(&self, slots: Vec<Option<(Item, bool)>>) -> DirRead {
+        let entries: Vec<(Item, bool)> = slots.into_iter().flatten().collect();
+        DirRead::Read {
+            meta: self.meta,
+            incomplete: self.incomplete || entries.len() < self.job.raw.len(),
+            entries,
+        }
+    }
+}
+
 /// Reads single directories by path with the same rules as a scan; used to
 /// verify cached data.
 pub struct DirReader {
@@ -444,19 +499,21 @@ impl DirReader {
         false
     }
 
-    pub fn read(&self, path: &[u8]) -> DirRead {
+    /// Opens and lists the directory at `path`; its entries are inspected
+    /// next (see [`DirReader::inspect`]).
+    pub fn open(&self, path: &[u8]) -> Opened {
         let fd = match sys::open_dir_path(path) {
             Ok(fd) => fd,
-            Err(e) => return DirRead::Unavailable(e),
+            Err(e) => return Opened::Done(DirRead::Unavailable(e)),
         };
         let meta = match sys::fstat(fd.as_fd()) {
             Ok(m) => m,
-            Err(e) => return DirRead::Unavailable(e),
+            Err(e) => return Opened::Done(DirRead::Unavailable(e)),
         };
         if self.excluded(fd.as_fd(), path, &meta) {
-            return DirRead::Excluded;
+            return Opened::Done(DirRead::Excluded);
         }
-        let (raw, mut incomplete) = match sys::list_dir(fd.as_fd()) {
+        let (raw, incomplete) = match sys::list_dir(fd.as_fd()) {
             Ok(listed) => (listed.entries, listed.incomplete),
             Err(_) => (Vec::new(), true),
         };
@@ -464,25 +521,38 @@ impl DirReader {
         if raw.len() > INODE_ORDER_THRESHOLD && self.ctx.is_rotational(meta.dev) {
             order.sort_by_key(|&i| raw[i].ino);
         }
-        let job = Inspection {
-            dir: Arc::new(DirFd::new(fd, &self.ctx)),
-            dir_path: path.to_vec(),
-            raw,
-            order,
-        };
-        let mut slots: Vec<Option<(Item, bool)>> = std::iter::repeat_with(|| None)
-            .take(job.raw.len())
-            .collect();
-        job.inspect_range(0..job.order.len(), &self.ctx, &mut |i, r| {
-            slots[i] = Some(r)
-        });
-        let entries: Vec<(Item, bool)> = slots.into_iter().flatten().collect();
-        // A cancelled read is incomplete.
-        incomplete |= entries.len() < job.raw.len();
-        DirRead::Read {
+        Opened::Listed(Listed {
             meta,
             incomplete,
-            entries,
+            job: Inspection {
+                dir: Arc::new(DirFd::new(fd, &self.ctx)),
+                dir_path: path.to_vec(),
+                raw,
+                order,
+            },
+        })
+    }
+
+    /// Inspects the entries at positions `range` of a listing (see
+    /// [`Listed::chunks`]), reporting each with its index.
+    pub fn inspect(
+        &self,
+        listed: &Listed,
+        range: std::ops::Range<usize>,
+        put: &mut dyn FnMut(usize, (Item, bool)),
+    ) {
+        listed.job.inspect_range(range, &self.ctx, put);
+    }
+
+    /// Reads the directory at `path` on this thread.
+    pub fn read(&self, path: &[u8]) -> DirRead {
+        match self.open(path) {
+            Opened::Done(read) => read,
+            Opened::Listed(listed) => {
+                let mut slots = listed.slots();
+                self.inspect(&listed, 0..listed.len(), &mut |i, r| slots[i] = Some(r));
+                listed.finish(slots)
+            }
         }
     }
 }

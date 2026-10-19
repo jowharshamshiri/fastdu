@@ -8,7 +8,7 @@
 mod dir;
 mod sched;
 
-pub use dir::{DirRead, DirReader};
+pub use dir::{DirRead, DirReader, Listed, Opened};
 
 /// The top-level directory of a scan, opened.
 pub struct Root {
