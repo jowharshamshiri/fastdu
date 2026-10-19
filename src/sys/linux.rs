@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{DirEntries, Kind, Meta, RawEntry, cvt, owned};
 
@@ -180,4 +181,51 @@ pub fn is_rotational(dev: u64) -> bool {
         .iter()
         .find_map(|rel| std::fs::read(format!("{base}/{rel}")).ok())
         .is_some_and(|v| v.first() == Some(&b'1'))
+}
+
+/// The kernel has no openat2 (before 5.6).
+static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
+
+/// Opens the directory at `path` (relative to `dir`, or absolute) with
+/// openat2, following no symlink in any component. `None` if the kernel
+/// has no openat2.
+pub fn open_dir_no_symlinks(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+) -> Option<io::Result<OwnedFd>> {
+    if NO_OPENAT2.load(Ordering::Relaxed) {
+        return None;
+    }
+    // `struct open_how` (libc's is not constructible).
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: libc::RESOLVE_NO_SYMLINKS,
+    };
+    // SAFETY: valid fd (or AT_FDCWD), NUL-terminated path and a complete
+    // open_how of the given size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd()),
+            path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOSYS) {
+            NO_OPENAT2.store(true, Ordering::Relaxed);
+            return None;
+        }
+        return Some(Err(e));
+    }
+    Some(owned(fd as libc::c_int))
 }

@@ -195,16 +195,68 @@ pub fn open_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     })
 }
 
-/// Opens a directory by absolute path, also when the path is longer than
-/// the system accepts in one call: then it is opened in pieces of whole
-/// components, each as long as fits. Symlinks in the last component are
-/// not followed.
+/// Opens the directory at `path`, relative to `dir` (or absolute, with
+/// `None`), without following a symlink in any component: a directory
+/// that was replaced by a symlink since it was read must not lead
+/// elsewhere.
+fn open_dir_strict(dir: Option<BorrowedFd<'_>>, path: &CStr) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = linux::open_dir_no_symlinks(dir, path) {
+        return result;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: valid fd (or AT_FDCWD) and NUL-terminated path.
+        return owned(unsafe {
+            libc::openat(
+                dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd()),
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW_ANY,
+            )
+        });
+    }
+    #[allow(unreachable_code)]
+    open_components(dir, path)
+}
+
+/// Like [`open_dir_strict`], one component at a time.
+fn open_components(dir: Option<BorrowedFd<'_>>, path: &CStr) -> io::Result<OwnedFd> {
+    let bytes = path.to_bytes();
+    let mut cur: Option<OwnedFd> = None;
+    if bytes.first() == Some(&b'/') || dir.is_none() {
+        assert_eq!(
+            bytes.first(),
+            Some(&b'/'),
+            "relative paths need a directory"
+        );
+        cur = Some(open_dir(c"/")?);
+    }
+    for part in bytes.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+        let name = CString::new(part).expect("paths contain no NUL");
+        let base = match (&cur, dir) {
+            (Some(fd), _) => std::os::fd::AsFd::as_fd(fd),
+            (None, Some(d)) => d,
+            (None, None) => unreachable!("absolute paths start at the root"),
+        };
+        cur = Some(open_dir_at(base, &name)?);
+    }
+    match cur {
+        Some(fd) => Ok(fd),
+        // An empty relative path: the directory itself.
+        None => open_dir_at(dir.expect("relative paths have a directory"), c"."),
+    }
+}
+
+/// Opens a directory by absolute path without following symlinks in any
+/// component, also when the path is longer than the system accepts in one
+/// call: then it is opened in pieces of whole components, each as long as
+/// fits.
 pub fn open_dir_path(path: &[u8]) -> io::Result<OwnedFd> {
     assert!(path.first() == Some(&b'/'), "path must be absolute");
     let max = libc::PATH_MAX as usize - 1;
     if path.len() <= max {
         let cpath = CString::new(path).expect("paths contain no NUL");
-        return open_dir(&cpath);
+        return open_dir_strict(None, &cpath);
     }
     let mut dir = open_dir(c"/")?;
     let mut rest = &path[1..];
@@ -221,7 +273,7 @@ pub fn open_dir_path(path: &[u8]) -> io::Result<OwnedFd> {
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ENAMETOOLONG))?
         };
         let piece = CString::new(&rest[..take]).expect("paths contain no NUL");
-        dir = open_dir_at(std::os::fd::AsFd::as_fd(&dir), &piece)?;
+        dir = open_dir_strict(Some(std::os::fd::AsFd::as_fd(&dir)), &piece)?;
         rest = &rest[take..];
         while let Some(r) = rest.strip_prefix(b"/") {
             rest = r;
@@ -273,6 +325,35 @@ pub fn raise_nofile_limit() {
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn paths_through_symlinks_are_not_opened() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(p.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink(p.join("real"), p.join("link")).unwrap();
+        let path = |rel: &str| p.join(rel).as_os_str().as_encoded_bytes().to_vec();
+        let ino = |fd: &OwnedFd| fstat(fd.as_fd()).unwrap().ino;
+        let sub = open_dir_path(&path("real/sub")).unwrap();
+        // A symlink in the middle or at the end is not followed.
+        for through in ["link/sub", "link"] {
+            let e = open_dir_path(&path(through)).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{through}");
+        }
+        // The same one component at a time (where openat2 is missing).
+        let c = |rel: &str| CString::new(path(rel)).unwrap();
+        assert_eq!(
+            ino(&open_components(None, &c("real/sub")).unwrap()),
+            ino(&sub)
+        );
+        // O_NOFOLLOW with O_DIRECTORY says ENOTDIR or ELOOP, by system.
+        let refused = |e: io::Error| matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR));
+        assert!(refused(open_components(None, &c("link/sub")).unwrap_err()));
+        let base = open_dir_path(&path("")).unwrap();
+        let rel = open_components(Some(base.as_fd()), c"real/sub").unwrap();
+        assert_eq!(ino(&rel), ino(&sub));
+        assert!(open_components(Some(base.as_fd()), c"link/sub").is_err());
+    }
 
     #[test]
     fn listing_and_stat_agree_with_std() {
@@ -357,6 +438,16 @@ mod tests {
             fstat(opened.as_fd()).unwrap().ino,
             fstat(fd.as_fd()).unwrap().ino
         );
+        // Reached through a symlink, the same long path is refused.
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path().join(&name), &link).unwrap();
+        let mut through = link.clone();
+        for _ in 1..30 {
+            through.push(&name);
+        }
+        let e = open_dir_path(through.as_os_str().as_encoded_bytes()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
+        std::fs::remove_file(&link).unwrap();
         // Clean up from the deepest level upwards.
         let mut dirs = vec![open_dir(&base).unwrap()];
         for _ in 0..29 {

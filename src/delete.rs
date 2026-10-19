@@ -150,7 +150,8 @@ pub fn execute(
         report,
         ignore_all,
     };
-    let base = match sys::open_dir(&plan.parent) {
+    // Not by following symlinks: what was scanned may have been replaced.
+    let base = match sys::open_dir_path(plan.parent.as_bytes()) {
         Ok(fd) => fd,
         Err(e) => {
             return match run.settle(0, Err(e), None) {

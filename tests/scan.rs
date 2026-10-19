@@ -865,3 +865,28 @@ fn a_fresh_scan_reads_the_directory_on_screen_first() {
     assert!(left >= 200, "{left} of 301 directories of `other` left");
     assert_eq!(describe(&t), describe(&scan_tree(p, &opts)));
 }
+
+#[test]
+fn deletion_does_not_follow_a_directory_replaced_by_a_symlink() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    fs::create_dir_all(p.join("scanned/a/b")).unwrap();
+    fs::write(p.join("scanned/a/b/file"), b"f").unwrap();
+    fs::create_dir_all(p.join("victim/b")).unwrap();
+    fs::write(p.join("victim/b/file"), b"keep me").unwrap();
+    let mut t = scan_tree(&p.join("scanned"), &two_threads());
+    // After the scan, `a` is replaced by a symlink to another directory
+    // that has a `b` too.
+    fs::rename(p.join("scanned/a"), p.join("moved")).unwrap();
+    symlink(p.join("victim"), p.join("scanned/a")).unwrap();
+
+    let b = find(&t, "a/b");
+    let mut ui = Answer::new(Decision::Abort);
+    let mut ignore_all = false;
+    delete(&mut t, b, &mut ui, &mut ignore_all);
+    assert_eq!(fs::read(p.join("victim/b/file")).unwrap(), b"keep me");
+    assert_eq!(ui.failures.len(), 1);
+    // Refused as a symlink (ELOOP) or as no directory (ENOTDIR), by system.
+    assert!([libc::ELOOP, libc::ENOTDIR].contains(&ui.failures[0].1));
+    assert!(t.contains(b));
+}

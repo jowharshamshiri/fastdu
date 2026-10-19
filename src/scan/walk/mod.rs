@@ -25,8 +25,7 @@ impl Root {
         let msg = |what: &str, e: &std::io::Error| format!("{what}: {}", strerror(e));
         let real = std::fs::canonicalize(path).map_err(|e| msg("Error obtaining full path", &e))?;
         let path = real.as_os_str().as_bytes().to_vec();
-        let cpath = CString::new(path.clone()).expect("path contains no NUL");
-        let dir = sys::open_dir(&cpath).map_err(|e| msg("Error changing directory", &e))?;
+        let dir = sys::open_dir_path(&path).map_err(|e| msg("Error changing directory", &e))?;
         let meta = sys::fstat(dir.as_fd())
             .map_err(|e| msg("Error obtaining directory information", &e))?;
         if meta.kind != Kind::Dir {
@@ -49,7 +48,6 @@ impl Root {
     }
 }
 
-use std::ffi::CString;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
