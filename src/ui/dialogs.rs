@@ -1,11 +1,10 @@
 //! Small windows drawn on top of the browser, and the scan feedback.
 
 use super::ViewOptions;
-use super::browser::print_size;
 use super::screen::{Role, Screen};
 use super::term::Key;
 use crate::cli::PROGRAM;
-use crate::format::{NumberFormat, crop, display_bytes, pad_right};
+use crate::format::{crop, display_bytes, pad_right};
 
 /// Minimum terminal size; smaller terminals get a warning first.
 pub const MIN_ROWS: usize = 17;
@@ -20,13 +19,6 @@ pub fn draw_too_small(s: &mut Screen) {
     s.mvaddstr(0, 0, "Warning: terminal too small,");
     s.mvaddstr(1, 1, "please either resize your terminal,");
     s.mvaddstr(2, 1, "press i to ignore, or press q to quit.");
-}
-
-/// Plain text lines on an otherwise empty screen (shell errors).
-pub fn draw_text(s: &mut Screen, lines: &[String]) {
-    for (i, line) in lines.iter().enumerate() {
-        s.mvaddstr(i as i32, 0, line);
-    }
 }
 
 /// A row of options, the selected one in reverse video.
@@ -126,26 +118,24 @@ pub fn draw_delete_error(s: &mut Screen, path: &[u8], error: &str, selected: usi
     );
 }
 
-/// State of the scan/import feedback.
+/// State of the feedback of an export.
 #[derive(Debug, Default)]
-pub struct ScanView {
+pub struct ExportView {
     /// Importing a file rather than scanning.
     pub loading: bool,
     pub current: Vec<u8>,
     pub last_error: Option<Vec<u8>>,
     pub items: u64,
-    /// Total size so far, or 0 when not tracked (exports).
-    pub size: u64,
     /// The first `q` was pressed with `--confirm-quit`.
     pub confirm_abort: bool,
     anim: usize,
 }
 
-impl ScanView {
-    pub fn new(loading: bool) -> ScanView {
-        ScanView {
+impl ExportView {
+    pub fn new(loading: bool) -> ExportView {
+        ExportView {
             loading,
-            ..ScanView::default()
+            ..ExportView::default()
         }
     }
 
@@ -185,11 +175,6 @@ impl ScanView {
         s.waddstr(2, 2, "Total items: ");
         s.set(Role::Num);
         s.addstr(&format!("{:<9}", self.items));
-        if self.size != 0 {
-            s.set(Role::Default);
-            s.waddstr(2, 24, "size: ");
-            print_size(s, opts, Role::Default, self.size);
-        }
         s.set(Role::Default);
         let current = display_bytes(&self.current);
         s.waddstr(
@@ -248,22 +233,13 @@ impl ScanView {
     }
 
     /// The single status line of `-1`, without the leading carriage return.
-    pub fn status_line(&self, fmt: &NumberFormat) -> String {
+    pub fn status_line(&self) -> String {
         let current = display_bytes(&self.current);
-        if self.size != 0 {
-            let (v, unit) = fmt.scale(self.size);
-            format!(
-                "{} {:>8} files /{v:5.1} {unit}",
-                pad_right(&crop(&current, 55), 55),
-                self.items
-            )
-        } else {
-            format!(
-                "{} {:>8} files",
-                pad_right(&crop(&current, 65), 65),
-                self.items
-            )
-        }
+        format!(
+            "{} {:>8} files",
+            pad_right(&crop(&current, 65), 65),
+            self.items
+        )
     }
 }
 
@@ -291,6 +267,7 @@ pub fn draw_scan_error(s: &mut Screen, path: &[u8], message: &str) {
 mod tests {
     use super::*;
     use crate::cli::{ColorScheme, ReadOnly};
+    use crate::format::NumberFormat;
     use crate::ui::screen::Theme;
     use std::time::Duration;
 
@@ -314,16 +291,15 @@ mod tests {
 
     #[test]
     fn progress_window_contents() {
-        let mut v = ScanView::new(false);
+        let mut v = ExportView::new(false);
         v.items = 1234;
-        v.size = 5 * 1024 * 1024;
         v.current = b"/home/user/some/file".to_vec();
         v.last_error = Some(b"/home/user/locked".to_vec());
         let mut s = screen();
         v.draw(&mut s, &opts(100));
         let rows: Vec<String> = (0..24).map(|r| s.row_text(r)).collect();
         assert!(rows[7].contains("Scanning..."));
-        assert!(rows[9].contains("Total items: 1234     size:   5.0 MiB"));
+        assert!(rows[9].contains("Total items: 1234"));
         assert!(rows[10].contains("Current item: /home/user/some/file"));
         assert!(rows[12].contains("Warning: error scanning /home/user/locked"));
         assert!(rows[13].contains("some directory sizes may not be correct"));
@@ -334,7 +310,7 @@ mod tests {
 
     #[test]
     fn animation_cycles_and_quiet_mode_is_static() {
-        let mut v = ScanView::new(true);
+        let mut v = ExportView::new(true);
         let mut s = screen();
         let o = opts(100);
         let frames: Vec<String> = (0..20)
@@ -349,13 +325,13 @@ mod tests {
         assert!(frames[18].contains("          "));
         assert!(frames[19].contains("L         "));
         let mut s = screen();
-        ScanView::new(true).draw(&mut s, &opts(2000));
+        ExportView::new(true).draw(&mut s, &opts(2000));
         assert!(s.row_text(15).contains("Loading..."));
     }
 
     #[test]
     fn abort_keys_with_confirmation() {
-        let mut v = ScanView::new(false);
+        let mut v = ExportView::new(false);
         assert!(v.key(Key::Char('q'), false));
         assert!(!v.key(Key::Char('q'), true));
         assert!(v.confirm_abort);
@@ -367,21 +343,12 @@ mod tests {
 
     #[test]
     fn status_line_formats() {
-        let mut v = ScanView::new(false);
+        let mut v = ExportView::new(false);
         v.current = b"/x".to_vec();
         v.items = 42;
-        let fmt = NumberFormat {
-            si: false,
-            thousands_sep: '.',
-        };
         assert_eq!(
-            v.status_line(&fmt),
+            v.status_line(),
             format!("/x{} {:>8} files", " ".repeat(63), 42)
-        );
-        v.size = 2048;
-        assert_eq!(
-            v.status_line(&fmt),
-            format!("/x{} {:>8} files /  2.0 KiB", " ".repeat(53), 42)
         );
     }
 

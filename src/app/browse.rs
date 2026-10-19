@@ -1,41 +1,106 @@
-//! The interactive browser: building the tree (from the cache or a scan),
-//! the key loop that keeps the tree current while it is browsed, and
-//! spawning a shell.
+//! The interactive browser. It opens at once: a scanned directory's tree
+//! grows as its directories are read (the one on screen first), cached or
+//! imported data shows up as it is loaded, and the status panel says what
+//! is going on. While browsing, the tree is kept current.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::save::Saver;
-use super::scan::{self, Target};
 use super::session::{INPUT_INTERVAL, Session, UiResult};
 use super::shell::{run_shell, shell_command};
 use super::{AppError, job_error};
 use crate::build::TreeBuilder;
-use crate::cache::{CacheDir, Found};
+use crate::cache::CacheDir;
+use crate::cli::PanelSide;
 use crate::errors::strerror;
 use crate::format::display_bytes;
-use crate::job::{Destination, ScanJob, Source};
+use crate::job::{Destination, ScanJob, ScanMsg, Source};
 use crate::model::{NodeId, NodeRef, Tree};
-use crate::scan::{Outcome, ScanOptions};
+use crate::scan::{Outcome, Root, ScanOptions};
+use crate::ui::ViewOptions;
 use crate::ui::browser::{Action, Browser};
 use crate::ui::dialogs;
 use crate::ui::help::Help;
+use crate::ui::panel::{self, Activity, Status};
+use crate::ui::screen::{Rect, Screen};
 use crate::ui::term::{Event, Key};
 use crate::verify::{Focus, Verifier};
 use crate::watch::{self, Change, Watcher};
 
-/// What to browse and how.
+/// What to browse.
+pub(super) enum Start {
+    /// A directory, opened already; `cache` is where its caches live,
+    /// unless caching is off.
+    Scan { root: Root, cache: Option<CacheDir> },
+    /// An export read from `reader`.
+    Import {
+        reader: Box<dyn Read + Send>,
+        name: Vec<u8>,
+    },
+}
+
 pub(super) struct Setup {
-    pub source: Source,
+    pub start: Start,
     pub scan: ScanOptions,
     pub extended: bool,
-    /// Where caches live; `None` when caching is off or the data is
-    /// imported.
-    pub cache: Option<CacheDir>,
+    pub panel: PanelSide,
 }
+
+/// Where loaded data comes from.
+enum LoadKind {
+    /// A cache of the scanned directory or of one of its ancestors.
+    Cache {
+        file: PathBuf,
+        created: u64,
+        from_ancestor: bool,
+        /// The system's history of changes since the cache was written is
+        /// replayed by the watcher.
+        replay: bool,
+    },
+    Import {
+        name: String,
+    },
+}
+
+/// Data being loaded into the tree.
+struct Loading {
+    job: ScanJob,
+    builder: TreeBuilder,
+    kind: LoadKind,
+    /// Messages received while waiting for input, not applied yet.
+    ready: VecDeque<ScanMsg>,
+    items: u64,
+    current: Vec<u8>,
+    /// The top-level directory of a cache was found to be the scanned one.
+    checked: bool,
+}
+
+/// Where the tree came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Origin {
+    Scanned,
+    Cached,
+    Imported(String),
+}
+
+/// What the tree is going through; a change is shown at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Loading,
+    Scanning,
+    Checking,
+    Current,
+    Imported,
+    Stopped,
+}
+
+/// How long one turn of the loop may spend applying loaded data.
+const LOAD_BUDGET: Duration = Duration::from_millis(10);
 
 pub(super) struct App {
     pub tree: Tree,
@@ -46,8 +111,20 @@ pub(super) struct App {
     /// "Ignore all" was chosen after a deletion error.
     pub ignore_all: bool,
     scan: ScanOptions,
-    /// Keeps the tree current; `None` for imported data, and once the
-    /// top-level directory can no longer be read.
+    pub panel: PanelSide,
+    /// The scanned directory; `None` for imports.
+    top: Option<Root>,
+    loading: Option<Loading>,
+    origin: Origin,
+    /// The first reading of the whole tree is under way.
+    first_pass: bool,
+    /// Why the tree is no longer kept current.
+    stopped: Option<String>,
+    /// Loading an import failed: once the message is read, the program
+    /// ends with a failure.
+    fatal: bool,
+    /// Keeps the tree current; `None` while loading, for imported data, and
+    /// once the top-level directory can no longer be read.
     pub verifier: Option<Verifier>,
     /// Keeps the cache current; `None` when caching is off.
     pub saver: Option<Saver>,
@@ -59,9 +136,13 @@ pub(super) struct App {
     /// The open directory and its path, to find it again when it is
     /// replaced in the tree.
     open: Option<(NodeRef, Vec<u8>)>,
-    /// Sizes in the open directory changed: it is sorted again before the
-    /// next frame.
+    /// Sizes or entries in the open directory changed: it is listed again
+    /// before the next frame.
     resort: bool,
+}
+
+fn path_of(tree: &Tree, id: NodeId) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(&tree.path_of(id)))
 }
 
 /// Why changes are not watched.
@@ -72,27 +153,34 @@ fn unwatched(e: &std::io::Error) -> String {
     )
 }
 
-fn path_of(tree: &Tree, id: NodeId) -> PathBuf {
-    PathBuf::from(OsStr::from_bytes(&tree.path_of(id)))
+/// Draws the browser and the status panel in their places, and the
+/// browser's popup over both.
+pub(super) fn draw_main(
+    s: &mut Screen,
+    side: PanelSide,
+    tree: &Tree,
+    browser: &mut Browser,
+    status: &Status,
+    opts: &ViewOptions,
+) {
+    let full = s.full();
+    let (browser_area, panel_area) = panel::layout(full, side);
+    s.set_area(browser_area);
+    browser.draw(s, tree, opts);
+    s.set_area(panel_area);
+    panel::draw(s, side, status, opts);
+    s.set_area(full);
+    browser.draw_popup(s, tree, opts);
 }
 
-/// Whether the directory at the top of a cached tree is still the one the
-/// cache was made of. `None` if it cannot be checked (the scan that
-/// follows reports why).
-fn same_directory(tree: &Tree, root: NodeId) -> Option<bool> {
-    let meta = std::fs::metadata(path_of(tree, root)).ok()?;
-    Some(meta.dev() == tree[root].dev() && meta.ino() == tree[root].ino())
-}
-
-/// Builds the tree and browses it; finally saves the cache.
+/// Opens the browser and runs it; finally saves the cache.
 pub(super) fn start(session: Session, setup: Setup) -> Result<(), AppError> {
     let Setup {
-        source,
+        start,
         scan,
         extended,
-        cache,
+        panel,
     } = setup;
-    let fingerprint = scan.fingerprint(extended);
     let mut app = App {
         tree: Tree::new(extended),
         browser: Browser::default(),
@@ -100,17 +188,41 @@ pub(super) fn start(session: Session, setup: Setup) -> Result<(), AppError> {
         no_confirm: false,
         ignore_all: false,
         scan,
+        panel,
+        top: None,
+        loading: None,
+        origin: Origin::Scanned,
+        first_pass: false,
+        stopped: None,
+        fatal: false,
         verifier: None,
-        saver: cache.clone().map(|dir| Saver::new(dir, fingerprint)),
+        saver: None,
         watcher: None,
         watched: None,
         open: None,
         resort: false,
     };
-    app.initial(source, cache.as_ref(), fingerprint)?;
-    app.browse()?;
+    app.session.ensure_terminal()?;
+    match start {
+        Start::Import { reader, name } => {
+            let name = display_bytes(&name).into_owned();
+            app.origin = Origin::Imported(name.clone());
+            app.load(
+                Source::Import {
+                    reader,
+                    name: name.clone().into_bytes(),
+                },
+                LoadKind::Import { name },
+                TreeBuilder::new(),
+            )?;
+        }
+        Start::Scan { root, cache } => app.start_scan(root, cache, extended)?,
+    }
+    let result = app.browse();
     // Reading results stops before the last save.
     app.verifier = None;
+    app.loading = None;
+    result?;
     let history = app.watcher.as_ref().and_then(Watcher::history);
     match &mut app.saver {
         Some(saver) => saver.close(&app.tree, history).map_err(AppError::Message),
@@ -119,169 +231,238 @@ pub(super) fn start(session: Session, setup: Setup) -> Result<(), AppError> {
 }
 
 impl App {
-    fn initial(
+    /// Starts on a directory: from its cache if there is one, otherwise by
+    /// reading it.
+    fn start_scan(
         &mut self,
-        source: Source,
-        cache: Option<&CacheDir>,
-        fingerprint: u64,
+        root: Root,
+        cache: Option<CacheDir>,
+        extended: bool,
     ) -> Result<(), AppError> {
-        let imported = source.is_import();
+        let fingerprint = self.scan.fingerprint(extended);
         let mut notices = Vec::new();
-        // A path that cannot be resolved has no cache and is not watched;
-        // the scan reports it.
-        let root = match &source {
-            Source::Scan { path, .. } => std::fs::canonicalize(path)
-                .ok()
-                .map(|p| p.into_os_string().into_vec()),
-            _ => None,
-        };
-        let found = match (&root, cache) {
-            (Some(root), Some(cache)) => cache.find(root, fingerprint, &mut notices),
-            _ => None,
-        };
-        // The system's history of changes since the cache was written, if
-        // it keeps one and it covers the cache.
-        let history = match (&root, &found) {
-            (Some(root), Some(found)) => found
-                .header
+        let found = cache
+            .as_ref()
+            .and_then(|c| c.find(&root.path, fingerprint, &mut notices));
+        self.saver = cache.map(|dir| Saver::new(dir, fingerprint));
+        // The system's history of changes since the cache was written, if it
+        // keeps one and it covers the cache.
+        let history = found.as_ref().and_then(|f| {
+            f.header
                 .meta
                 .history
-                .filter(|h| watch::history_usable(root, h)),
-            _ => None,
-        };
+                .filter(|h| watch::history_usable(&root.path, h))
+        });
         // Watching starts before the tree is built, so changes made
         // meanwhile are not missed.
-        if let Some(root) = &root {
-            match Watcher::start(root, history) {
-                Ok(w) => self.watcher = w,
-                Err(e) => notices.push(unwatched(&e)),
-            }
+        match Watcher::start(&root.path, history) {
+            Ok(w) => self.watcher = w,
+            Err(e) => notices.push(unwatched(&e)),
         }
+        for notice in notices {
+            self.browser.show_message(notice);
+        }
+        self.top = Some(root);
+        match found {
+            Some(found) => {
+                let kind = LoadKind::Cache {
+                    file: found.path.clone(),
+                    created: found.header.meta.created,
+                    from_ancestor: found.subtree.is_some(),
+                    replay: history.is_some(),
+                };
+                self.load(Source::Cache(found), kind, TreeBuilder::cached())
+            }
+            None => self.scan_fresh(),
+        }
+    }
 
-        let mut cached_since = None;
-        if let Some(found) = found {
-            let from_ancestor = found.subtree.is_some();
-            cached_since = self.load_cache(found, &mut notices)?;
-            // The directory gets a cache of its own, which is faster to
-            // load than its ancestor's.
-            if cached_since.is_some()
-                && from_ancestor
-                && let Some(saver) = &mut self.saver
-            {
-                saver.changed();
-            }
-        }
-        let fresh = self.tree.root().is_none();
-        if fresh {
-            self.produce(source)?;
-        }
-        let root = self.tree.root().expect("a tree was built");
-        if let Some(w) = &mut self.watcher
-            && let Err(e) = w.attach(&self.tree)
-        {
-            notices.push(unwatched(&e));
-            self.watcher = None;
-        }
-        self.session.ensure_terminal()?;
-        if !notices.is_empty() {
-            notices.extend([String::new(), "Press any key to continue.".to_owned()]);
-            self.session
-                .wait_key(&mut |s, _| dialogs::draw_text(s, &notices))?;
-        }
+    /// Starts loading data into the empty tree.
+    fn load(
+        &mut self,
+        source: Source,
+        kind: LoadKind,
+        builder: TreeBuilder,
+    ) -> Result<(), AppError> {
+        let job = ScanJob::spawn(source, Destination::Tree).map_err(|e| job_error(&e))?;
+        self.loading = Some(Loading {
+            job,
+            builder,
+            kind,
+            ready: VecDeque::new(),
+            items: 0,
+            current: Vec::new(),
+            checked: false,
+        });
+        Ok(())
+    }
+
+    /// Starts reading the scanned directory from scratch: the tree is just
+    /// its top-level directory, the rest appears as it is read.
+    fn scan_fresh(&mut self) -> Result<(), AppError> {
+        let top = self.top.as_ref().expect("scans have a top-level directory");
+        let mut builder = TreeBuilder::cached();
+        builder.item(&mut self.tree, top.item(&self.scan));
+        builder.leave();
+        let root = builder
+            .finish(&mut self.tree, true)
+            .expect("the top-level directory was added");
         self.browser.open(&mut self.tree, root);
         self.remember_open();
-        if let Some(time) = cached_since {
-            self.browser.set_cached_since(time);
-        }
-        if !imported {
-            // With a history of changes, what changed is known; otherwise
-            // directories with changed stamps are looked for first.
-            let replay = cached_since.is_some() && history.is_some();
-            let probe = cached_since.is_some() && !replay;
-            let mut verifier =
-                Verifier::start(&self.tree, &self.scan, probe).map_err(|e| job_error(&e))?;
-            if replay {
-                verifier.track_reports();
-            }
-            self.verifier = Some(verifier);
-        }
-        if fresh && let Some(saver) = &mut self.saver {
-            let history = self.watcher.as_ref().and_then(Watcher::history);
-            saver
-                .start(&self.tree, history)
-                .map_err(AppError::Message)?;
+        self.origin = Origin::Scanned;
+        self.first_pass = true;
+        self.start_verifier(false, false)?;
+        // Saved once everything is read.
+        if let Some(saver) = &mut self.saver {
+            saver.changed();
         }
         Ok(())
     }
 
-    /// Loads the cached data; returns when the cache was written, or `None`
-    /// if it cannot be used (with the reason in `notices`) or does not have
-    /// the directory.
-    fn load_cache(
-        &mut self,
-        found: Found,
-        notices: &mut Vec<String>,
-    ) -> Result<Option<u64>, AppError> {
-        let created = found.header.meta.created;
-        let name = found.path.display().to_string();
-        let job =
-            ScanJob::spawn(Source::Cache(found), Destination::Tree).map_err(|e| job_error(&e))?;
-        let mut builder = TreeBuilder::cached();
-        let mut target = Target::Tree {
-            tree: &mut self.tree,
-            builder: &mut builder,
-            browser: &mut self.browser,
-            watcher: self.watcher.as_mut(),
-        };
-        match scan::drive(&mut self.session, job, true, &mut target)? {
-            Outcome::Complete => {
-                let Some(root) = builder.finish(&mut self.tree, true) else {
-                    return Ok(None);
-                };
-                match same_directory(&self.tree, root) {
-                    Some(true) => return Ok(Some(created)),
-                    Some(false) => notices.push(format!(
-                        "{} is not the directory that was cached; scanning it.",
-                        display_bytes(&self.tree.path_of(root))
-                    )),
-                    None => {}
-                }
-                self.tree = Tree::new(self.tree.is_extended());
-                Ok(None)
-            }
-            Outcome::Aborted => Err(AppError::Quit),
-            Outcome::Failed { message, .. } => {
-                builder.finish(&mut self.tree, false);
-                notices.push(format!("Ignoring the cache {name}: {message}."));
-                Ok(None)
-            }
+    fn start_verifier(&mut self, probe: bool, replay: bool) -> Result<(), AppError> {
+        let mut verifier =
+            Verifier::start(&self.tree, &self.scan, probe).map_err(|e| job_error(&e))?;
+        if replay {
+            verifier.track_reports();
         }
+        self.verifier = Some(verifier);
+        if let Some(w) = &mut self.watcher
+            && let Err(e) = w.attach(&self.tree)
+        {
+            self.browser.show_message(unwatched(&e));
+            self.watcher = None;
+        }
+        Ok(())
     }
 
-    /// Builds the tree from a scan or import.
-    fn produce(&mut self, source: Source) -> Result<(), AppError> {
-        let loading = source.is_import();
-        let job = ScanJob::spawn(source, Destination::Tree).map_err(|e| job_error(&e))?;
-        let mut builder = TreeBuilder::new();
-        let mut target = Target::Tree {
-            tree: &mut self.tree,
-            builder: &mut builder,
-            browser: &mut self.browser,
-            watcher: self.watcher.as_mut(),
+    /// Applies loaded data; returns whether what is shown changed.
+    fn advance_loading(&mut self) -> Result<bool, AppError> {
+        let Some(l) = &mut self.loading else {
+            return Ok(false);
         };
-        match scan::drive(&mut self.session, job, loading, &mut target)? {
-            Outcome::Complete => {
+        let start = Instant::now();
+        let mut applied = false;
+        let mut finished = None;
+        while start.elapsed() < LOAD_BUDGET {
+            let Some(msg) = l.ready.pop_front().or_else(|| l.job.recv(Duration::ZERO)) else {
+                break;
+            };
+            match msg {
+                ScanMsg::Batch(events) => {
+                    for event in events {
+                        l.builder.apply(&mut self.tree, event);
+                    }
+                    applied = true;
+                }
+                ScanMsg::Progress(report) => {
+                    l.items = report.items;
+                    l.current = report.current;
+                }
+                ScanMsg::Finished(outcome) => {
+                    finished = Some(outcome);
+                    break;
+                }
+            }
+        }
+        if let Some(root) = l.builder.root() {
+            if let LoadKind::Cache { .. } = l.kind
+                && !l.checked
+            {
+                let top = self
+                    .top
+                    .as_ref()
+                    .expect("caches are of scanned directories");
+                if (self.tree[root].dev(), self.tree[root].ino()) != top.identity() {
+                    let path = display_bytes(&top.path).into_owned();
+                    self.abandon_load();
+                    self.browser.show_message(format!(
+                        "{path} is not the directory that was cached; scanning it."
+                    ));
+                    self.scan_fresh()?;
+                    return Ok(true);
+                }
+                l.checked = true;
+            }
+            if self.browser.list.dir().is_none() {
+                self.browser.open(&mut self.tree, root);
+                self.remember_open();
+            }
+        }
+        if applied {
+            self.resort = true;
+        }
+        if let Some(outcome) = finished {
+            self.finish_loading(outcome)?;
+            return Ok(true);
+        }
+        Ok(applied)
+    }
+
+    /// Drops the data loaded so far; the loading job is cancelled.
+    fn abandon_load(&mut self) {
+        let l = self.loading.take().expect("loading");
+        self.browser.close();
+        self.open = None;
+        l.builder.finish(&mut self.tree, false);
+    }
+
+    fn finish_loading(&mut self, outcome: Outcome) -> Result<(), AppError> {
+        let Loading {
+            job, builder, kind, ..
+        } = self.loading.take().expect("loading");
+        job.finish();
+        match (kind, outcome) {
+            (
+                LoadKind::Cache {
+                    created,
+                    from_ancestor,
+                    replay,
+                    ..
+                },
+                Outcome::Complete,
+            ) => match builder.finish(&mut self.tree, true) {
+                // The cache of an ancestor does not have this directory.
+                None => self.scan_fresh(),
+                Some(_) => {
+                    self.origin = Origin::Cached;
+                    self.browser.set_cached_since(created);
+                    self.first_pass = true;
+                    // With a history of changes, what changed is known;
+                    // otherwise directories with changed stamps are looked
+                    // for first.
+                    self.start_verifier(!replay, replay)?;
+                    // The directory gets a cache of its own, which is
+                    // faster to load than its ancestor's.
+                    if from_ancestor && let Some(saver) = &mut self.saver {
+                        saver.changed();
+                    }
+                    Ok(())
+                }
+            },
+            (LoadKind::Cache { file, .. }, Outcome::Failed { message, .. }) => {
+                self.browser.close();
+                self.open = None;
+                builder.finish(&mut self.tree, false);
+                self.browser
+                    .show_message(format!("Ignoring the cache {}: {message}.", file.display()));
+                self.scan_fresh()
+            }
+            (LoadKind::Import { .. }, Outcome::Complete) => {
                 builder
                     .finish(&mut self.tree, true)
-                    .expect("a complete scan has a top-level directory");
+                    .expect("a complete import has a top-level directory");
                 Ok(())
             }
-            Outcome::Aborted => Err(AppError::Quit),
-            Outcome::Failed { path, message } => {
-                scan::report_failure(&mut self.session, &mut target, &path, &message)?;
+            (LoadKind::Import { name }, Outcome::Failed { message, .. }) => {
+                self.browser.close();
+                self.open = None;
                 builder.finish(&mut self.tree, false);
-                Err(AppError::Reported)
+                self.browser
+                    .show_message(format!("Can't load {name}: {message}."));
+                self.fatal = true;
+                Ok(())
             }
+            (_, Outcome::Aborted) => unreachable!("loading is only cancelled by dropping it"),
         }
     }
 
@@ -330,35 +511,122 @@ impl App {
         self.browser.show_message(message);
     }
 
-    /// Advances saving, change watching and verification; returns whether
-    /// what is shown changed.
-    fn keep_current(&mut self) -> bool {
+    fn phase(&self) -> Phase {
+        let pending = Verifier::pending(&self.tree);
+        match (&self.loading, &self.stopped, &self.origin) {
+            (Some(_), _, _) => Phase::Loading,
+            (None, Some(_), _) => Phase::Stopped,
+            (None, None, Origin::Imported(_)) => Phase::Imported,
+            (None, None, Origin::Scanned) if pending > 0 && self.first_pass => Phase::Scanning,
+            (None, None, _) if pending > 0 => Phase::Checking,
+            (None, None, _) => Phase::Current,
+        }
+    }
+
+    /// What the status panel shows.
+    pub(super) fn status(&self) -> Status {
+        let tree = &self.tree;
+        let pending = Verifier::pending(tree);
+        let here = self.browser.list.dir().map_or(0, |d| tree[d].pending());
+        let items = tree.root().map_or(0, |r| tree[r].items() + 1);
+        let watching = match (&self.watcher, &self.origin) {
+            (_, Origin::Imported(_)) => "-".to_owned(),
+            (Some(w), _) => w.describe().to_owned(),
+            (None, _) => "nothing".to_owned(),
+        };
+        if let Some(l) = &self.loading {
+            let source = match &l.kind {
+                LoadKind::Cache { .. } => "cache".to_owned(),
+                LoadKind::Import { name } => name.clone(),
+            };
+            return Status {
+                activity: Activity::Loading { source },
+                items: l.items,
+                pending,
+                here,
+                current: Some(l.current.clone()),
+                watching,
+            };
+        }
+        let activity = match (self.phase(), &self.stopped, &self.origin) {
+            (Phase::Stopped, Some(why), _) => Activity::Stopped(why.clone()),
+            (Phase::Imported, _, Origin::Imported(name)) => Activity::Imported {
+                source: name.clone(),
+            },
+            (Phase::Scanning, _, _) => Activity::Scanning,
+            (Phase::Checking, _, _) => Activity::Checking,
+            (Phase::Current, _, _) => Activity::Current,
+            (phase, _, _) => unreachable!("{phase:?} without its cause"),
+        };
+        let current = self
+            .verifier
+            .as_ref()
+            .and_then(|v| v.last_read(tree))
+            .map(|id| tree.path_of(id));
+        Status {
+            activity,
+            items,
+            pending,
+            here,
+            current,
+            watching,
+        }
+    }
+
+    /// Height of the browser's part of the screen.
+    pub(super) fn browser_rows(&mut self) -> std::io::Result<i32> {
+        let (rows, cols) = self.session.size()?;
+        let full = Rect {
+            row: 0,
+            col: 0,
+            rows,
+            cols,
+        };
+        Ok(panel::layout(full, self.panel).0.rows)
+    }
+
+    /// Advances loading, saving, change watching and verification; returns
+    /// whether what is shown changed.
+    fn keep_current(&mut self) -> Result<bool, AppError> {
+        let mut loaded = false;
+        if self.loading.is_some() {
+            loaded = self.advance_loading()?;
+            // Once loading is over, reading starts right away.
+            if self.loading.is_some() {
+                return Ok(loaded);
+            }
+        }
         if let Some(saver) = &mut self.saver {
             if let Err(message) = saver.work(&self.tree) {
                 self.save_failed(message);
-                return true;
+                return Ok(true);
             }
             // The tree stays as it is until the save is encoded.
             if saver.encoding() {
-                return false;
+                return Ok(loaded);
             }
         }
         let Some(verifier) = &mut self.verifier else {
-            return false;
+            return Ok(loaded);
         };
         let before = Verifier::pending(&self.tree);
+        let last = verifier.last_read(&self.tree);
         let collected = verifier.collect(&mut self.tree);
         let dirty = verifier.take_dirty();
+        let read_more = verifier.last_read(&self.tree) != last;
         if let Some(e) = collected.root_lost {
             self.verifier = None;
             self.watcher = None;
             let root = self.tree.root().expect("the top-level directory stays");
-            self.browser.show_message(format!(
-                "Can't read {} any more ({}); showing what was known.",
+            let why = format!(
+                "can't read {} ({})",
                 display_bytes(&self.tree.path_of(root)),
                 strerror(&e)
-            ));
-            return true;
+            );
+            self.browser
+                .show_message(format!("Reading stopped: {why}; showing what was known."));
+            self.stopped = Some(why);
+            return Ok(true);
         }
         if !self.follow_open_dir() {
             let open = self.browser.list.dir();
@@ -366,15 +634,26 @@ impl App {
                 // Rows of removed entries must go before anything else.
                 self.browser.list.reload(&mut self.tree);
                 self.resort = false;
-            } else if collected.updated {
+            } else if collected.updated || !collected.structure.is_empty() {
                 self.resort = true;
             }
         }
-        if let Err(e) = self.apply_watched(!collected.structure.is_empty()) {
+        if let Err(e) = self.apply_watched(&collected.structure) {
             self.watcher = None;
             self.browser.show_message(unwatched(&e));
         }
         let pending = Verifier::pending(&self.tree);
+        let completed = pending == 0 && before > 0;
+        if completed && self.first_pass {
+            self.first_pass = false;
+            // File systems found below are watched too.
+            if let Some(w) = &mut self.watcher
+                && let Err(e) = w.attach(&self.tree)
+            {
+                self.browser.show_message(unwatched(&e));
+                self.watcher = None;
+            }
+        }
         let App {
             tree,
             browser,
@@ -392,19 +671,22 @@ impl App {
             if dirty {
                 saver.changed();
             }
-            let completed = pending == 0 && before > 0;
             let history = watcher.as_ref().and_then(Watcher::history);
             if let Err(message) = saver.start_if_due(tree, completed, history) {
                 self.save_failed(message);
-                return true;
+                return Ok(true);
             }
         }
-        collected.updated || !collected.structure.is_empty() || pending != before
+        Ok(loaded
+            || collected.updated
+            || !collected.structure.is_empty()
+            || pending != before
+            || read_more)
     }
 
     /// Passes the changes the watcher reported on to the verifier.
-    /// `structure`: directories were added to or replaced in the tree.
-    fn apply_watched(&mut self, structure: bool) -> std::io::Result<()> {
+    /// `structure`: directories whose entries were added or replaced.
+    fn apply_watched(&mut self, structure: &[NodeId]) -> std::io::Result<()> {
         let App {
             tree,
             browser,
@@ -416,13 +698,14 @@ impl App {
         let (Some(watcher), Some(verifier)) = (watcher, verifier) else {
             return Ok(());
         };
-        if structure {
-            watcher.tree_changed();
-        }
         let dir = browser.list.dir().expect("a directory is open");
         if *watched != Some(tree.node_ref(dir)) {
             watcher.focus(tree, dir)?;
             *watched = Some(tree.node_ref(dir));
+        }
+        // New directories are watched before they are read.
+        if !structure.is_empty() {
+            watcher.tree_changed(tree, structure)?;
         }
         for change in watcher.changes(tree)? {
             match change {
@@ -440,7 +723,7 @@ impl App {
     fn next_event(&mut self, undrawn: bool) -> UiResult<Option<Event>> {
         let encoding = self.saver.as_ref().is_some_and(Saver::encoding);
         let reading = self.verifier.as_ref().is_some_and(Verifier::reading);
-        if encoding || reading {
+        if self.loading.is_some() || encoding || reading {
             // Busy: input is checked every INPUT_INTERVAL, results are taken
             // as they come.
             if self.session.input_due()
@@ -448,7 +731,11 @@ impl App {
             {
                 return Ok(Some(event));
             }
-            if !encoding && let Some(v) = &mut self.verifier {
+            if let Some(l) = &mut self.loading {
+                if let Some(msg) = l.job.recv(INPUT_INTERVAL) {
+                    l.ready.push_back(msg);
+                }
+            } else if !encoding && let Some(v) = &mut self.verifier {
                 v.wait(INPUT_INTERVAL);
             }
             return Ok(None);
@@ -474,20 +761,25 @@ impl App {
         let mut mode = Mode::Browse;
         let mut redraw = true;
         let mut changed = false;
+        let mut shown_phase = None;
         loop {
-            changed |= self.keep_current();
-            if redraw || (changed && self.session.draw_due()) {
-                if std::mem::take(&mut self.resort) {
+            changed |= self.keep_current()?;
+            let phase = self.phase();
+            if redraw || shown_phase != Some(phase) || (changed && self.session.draw_due()) {
+                shown_phase = Some(phase);
+                if std::mem::take(&mut self.resort) && self.browser.list.dir().is_some() {
                     self.browser.list.reload(&mut self.tree);
                 }
+                let status = self.status();
                 let App {
                     tree,
                     browser,
                     session,
+                    panel,
                     ..
                 } = self;
                 session.frame(&mut |s, o| {
-                    browser.draw(s, tree, o);
+                    draw_main(s, *panel, tree, browser, &status, o);
                     match &mode {
                         Mode::Browse => {}
                         Mode::Help(h) => h.draw(s),
@@ -504,7 +796,7 @@ impl App {
             let Event::Key(key) = event else {
                 continue;
             };
-            let rows = self.session.rows()?;
+            let rows = self.browser_rows()?;
             match &mut mode {
                 Mode::Help(h) => {
                     if h.key(key) {
@@ -518,10 +810,17 @@ impl App {
                     mode = Mode::Browse;
                 }
                 Mode::Browse => {
-                    match self
+                    let action = self
                         .browser
-                        .key(&mut self.tree, key, rows, &self.session.opts)
-                    {
+                        .key(&mut self.tree, key, rows, &self.session.opts);
+                    let changes_tree = matches!(
+                        action,
+                        Action::Refresh(_) | Action::Delete { .. } | Action::Shell(_)
+                    );
+                    match action {
+                        _ if changes_tree && self.loading.is_some() => {
+                            self.browser.show_message("Not available while loading.");
+                        }
                         Action::None => {}
                         Action::Quit => return Ok(()),
                         Action::ConfirmQuit => mode = Mode::ConfirmQuit,
@@ -531,6 +830,9 @@ impl App {
                         Action::Shell(dir) => self.shell(dir)?,
                     }
                 }
+            }
+            if self.fatal && !self.browser.has_message() {
+                return Err(AppError::Reported);
             }
             self.remember_open();
         }
@@ -557,13 +859,7 @@ impl App {
             v.mark_subtree(&mut self.tree, dir);
         }
         if let Some(message) = error {
-            let lines = [
-                message,
-                String::new(),
-                "Press any key to continue.".to_owned(),
-            ];
-            self.session
-                .wait_key(&mut |s, _| dialogs::draw_text(s, &lines))?;
+            self.browser.show_message(message);
         }
         Ok(())
     }

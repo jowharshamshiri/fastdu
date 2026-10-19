@@ -150,8 +150,9 @@ impl RawListing {
     }
 }
 
-/// Fills in everything that follows from a successful stat call.
-pub(super) fn apply_meta(item: &mut Item, m: &Meta, ctx: &Ctx) {
+/// Fills in everything that follows from a successful stat call, for a scan
+/// with `opts` of a top-level directory on device `root_dev`.
+pub(super) fn apply_meta(item: &mut Item, m: &Meta, opts: &ScanOptions, root_dev: u64) {
     item.ino = m.ino;
     item.dev = m.dev;
     match m.kind {
@@ -165,7 +166,7 @@ pub(super) fn apply_meta(item: &mut Item, m: &Meta, ctx: &Ctx) {
     if m.kind != Kind::Dir && m.nlink > 1 {
         item.flags.insert(Flags::HLNKC);
     }
-    if ctx.opts.same_fs && item.dev != ctx.root_dev {
+    if opts.same_fs && item.dev != root_dev {
         item.flags.insert(Flags::OTHFS);
     }
     if !item.flags.intersects(Flags::EXCLUDED_ANY) {
@@ -339,7 +340,12 @@ fn inspect(dir: BorrowedFd<'_>, entry: &RawEntry, path: &[u8], ctx: &Ctx) -> (It
             .then(|| sys::stat_at(dir, name, true).ok())
             .flatten()
             .filter(|t| t.kind != Kind::Dir);
-        apply_meta(&mut item, target.as_ref().unwrap_or(&m), ctx);
+        apply_meta(
+            &mut item,
+            target.as_ref().unwrap_or(&m),
+            &ctx.opts,
+            ctx.root_dev,
+        );
     }
 
     let skip = Flags::ERR | Flags::EXCLUDED_ANY;

@@ -194,12 +194,18 @@ fn import_errors_carry_positions() {
 fn browsing_requires_a_terminal() {
     let d = tempfile::tempdir().unwrap();
     cmd()
-        .args(["-0"])
         .arg(d.path())
         .write_stdin("")
         .assert()
         .code(1)
         .stderr("Standard input is not a TTY. Did you mean to import a file using '-f -'?\n");
+    // Problems with the directory come first.
+    cmd()
+        .arg("/nonexistent/path")
+        .write_stdin("")
+        .assert()
+        .code(1)
+        .stderr("Error obtaining full path: No such file or directory.\n");
 }
 
 #[test]

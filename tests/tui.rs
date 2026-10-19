@@ -25,13 +25,19 @@ fn sample() -> tempfile::TempDir {
     d
 }
 
+/// Starts the browser on `dir` and waits until everything is read.
 fn start(args: &[&str], dir: &Path) -> Tui {
     let mut all = args.to_vec();
     all.push(".");
     let t = Tui::spawn(&all, dir, 24, 80);
     t.wait_for("for help");
+    t.wait_for("Up to date");
     t
 }
+
+/// The row of the browser's footer on a 24-row screen with the panel at
+/// the bottom.
+const FOOTER: u16 = 19;
 
 #[test]
 fn listing_navigation_and_quit() {
@@ -47,13 +53,16 @@ fn listing_navigation_and_quit() {
     );
     assert!(t.row(1).starts_with(&format!("--- {} ---", real.display())));
     assert!(t.row(2).ends_with("/big"));
-    assert!(t.row(23).starts_with(" Total disk usage:"));
-    assert!(t.row(23).ends_with("Items: 7"));
+    assert!(t.row(FOOTER).starts_with(" Total disk usage:"));
+    assert!(t.row(FOOTER).ends_with("Items: 7"));
+    // The status panel below.
+    assert_eq!(t.row(20), "─".repeat(80));
+    assert!(t.row(21).starts_with(" Up to date  8 items"));
     t.send(ENTER);
     t.wait_for(" f1");
     assert!(t.row(1).contains("/big"));
     assert!(t.row(2).ends_with("/.."));
-    assert!(t.row(23).ends_with("Items: 3"));
+    assert!(t.row(FOOTER).ends_with("Items: 3"));
     t.send(LEFT);
     t.wait_until("parent listing", |s| s.contains(" small"));
     t.send("q");
@@ -114,7 +123,7 @@ fn delete_after_confirmation() {
     t.send(ENTER);
     t.wait_gone("/big");
     assert!(!d.path().join("big").exists());
-    assert!(t.row(23).ends_with("Items: 3"), "{}", t.row(23));
+    assert!(t.row(FOOTER).ends_with("Items: 3"), "{}", t.row(FOOTER));
     t.send("q");
     t.wait_exit();
 }
@@ -255,7 +264,7 @@ fn shell_runs_in_the_current_directory() {
         80,
         &[("FASTDU_SHELL", "pwd > shell-was-here")],
     );
-    t.wait_for("/big");
+    t.wait_for("Up to date");
     t.send(ENTER);
     t.wait_for(" f1");
     t.send("b");
@@ -284,7 +293,7 @@ fn shell_failure_is_reported() {
     t.wait_for("/big");
     t.send("b");
     t.wait_for("ERROR: Can't execute shell interpreter: exit 127");
-    t.wait_for("Press any key to continue.");
+    t.wait_for("Press any key to continue");
     // The key that dismisses the message does nothing else.
     t.send("q");
     t.wait_for("for help");
@@ -339,30 +348,27 @@ fn resize_redraws_at_the_new_size() {
     let d = sample();
     let mut t = start(&[], d.path());
     t.resize(30, 100);
-    t.wait_until("footer on the last row", |_| {
-        t.row(29).starts_with(" Total disk usage:")
+    t.wait_until("footer above the panel", |_| {
+        t.row(25).starts_with(" Total disk usage:")
     });
     t.resize(12, 40);
     t.wait_for("Warning: terminal too small,");
     t.resize(24, 80);
     t.wait_gone("terminal too small");
-    t.wait_until("footer on the last row", |_| {
-        t.row(23).starts_with(" Total disk usage:")
+    t.wait_until("footer above the panel", |_| {
+        t.row(FOOTER).starts_with(" Total disk usage:")
     });
     t.send("q");
     t.wait_exit();
 }
 
 #[test]
-fn scan_errors_are_shown_and_exit_with_failure() {
+fn directory_errors_are_reported_before_the_browser_opens() {
     let d = sample();
     let mut t = Tui::spawn(&["/nonexistent/dir"], d.path(), 24, 80);
-    t.wait_for("Error!");
-    t.wait_for("could not open /nonexistent/dir");
-    t.wait_for("Error obtaining full path: No such file or directory");
-    t.send(" ");
     assert_eq!(t.wait_exit(), 1);
-    assert!(!t.alternate_screen());
+    assert!(t.was_shown("Error obtaining full path: No such file or directory."));
+    assert!(!t.was_shown("for help"));
 }
 
 #[test]
@@ -422,13 +428,15 @@ fn stalled_import(dir: &Path) -> (thread::JoinHandle<()>, std::sync::mpsc::Sende
 }
 
 #[test]
-fn a_blocked_import_can_be_aborted() {
+fn a_blocked_import_can_be_left() {
     let d = tempfile::tempdir().unwrap();
     let (writer, done) = stalled_import(d.path());
     let mut t = Tui::spawn(&["-f", "pipe"], d.path(), 24, 80);
-    t.wait_for("Loading...");
-    t.wait_for("Total items: 41");
-    t.wait_for("/imported/file39");
+    // The items show up in the browser as they arrive.
+    t.wait_for("Loading     pipe, 41 items");
+    t.wait_for(" Reading     /imported/file39");
+    t.wait_for("--- /imported ---");
+    t.wait_for(" file39");
     // The import waits for input that never comes; the interface still
     // reacts at once.
     t.send("q");
@@ -438,17 +446,17 @@ fn a_blocked_import_can_be_aborted() {
 }
 
 #[test]
-fn abort_confirmation_while_the_import_is_blocked() {
+fn quit_confirmation_while_the_import_is_blocked() {
     let d = tempfile::tempdir().unwrap();
     let (writer, done) = stalled_import(d.path());
     let mut t = Tui::spawn(&["--confirm-quit", "-f", "pipe"], d.path(), 24, 80);
-    t.wait_for("Total items: 41");
+    t.wait_for("pipe, 41 items");
     t.send("q");
-    t.wait_for("Press y to confirm abort");
+    t.wait_for("Really quit? (y/N)");
     t.send("n");
-    t.wait_for("Press q to abort");
+    t.wait_gone("Really quit");
     t.send("q");
-    t.wait_for("Press y to confirm abort");
+    t.wait_for("Really quit? (y/N)");
     t.send("y");
     assert_eq!(t.wait_exit(), 0);
     drop(done);
@@ -538,11 +546,13 @@ fn thousands_separator_follows_the_locale() {
     t.wait_exit();
 }
 
-/// Starts the browser on `arg` with its caches in `cache`.
+/// Starts the browser with its caches in `cache` and waits until
+/// everything is read.
 fn start_cached(args: &[&str], dir: &Path, cache: &Path) -> Tui {
     let env = [("XDG_CACHE_HOME", cache.to_str().unwrap())];
     let t = Tui::spawn_env(args, dir, 24, 80, &env);
     t.wait_for("for help");
+    t.wait_for("Up to date");
     t
 }
 
@@ -565,9 +575,9 @@ fn later_runs_start_from_the_cache_and_check_it() {
     let d = sample();
     let cache = tempfile::tempdir().unwrap();
     let t = start_cached(&["."], d.path(), cache.path());
-    t.wait_for("/big");
-    // A fresh scan has nothing to check.
-    assert!(!t.was_shown("checking"));
+    // A fresh scan reads everything, with nothing to check.
+    assert!(t.was_shown("Scanning"));
+    assert!(!t.was_shown("Checking"));
     quit(t);
     let files = cache_files(cache.path());
     assert_eq!(files.len(), 1, "{files:?}");
@@ -589,10 +599,11 @@ fn later_runs_start_from_the_cache_and_check_it() {
     t.wait_for(" later");
     t.wait_gone(" small");
     t.wait_until("big to be checked", |s| {
-        s.contains("/big") && !s.contains("304.0 KiB") && !s.contains("checking")
+        s.contains("/big") && !s.contains("304.0 KiB")
     });
     // The cached listing came first, marked as not checked yet.
-    assert!(t.was_shown("checking 3 dirs"));
+    assert!(t.was_shown("3 directories to check"), "{}", t.output_text());
+    assert!(!t.was_shown("Scanning"));
     t.wait_until("no unchecked rows", |s| {
         !s.lines().any(|l| l.starts_with(" ~"))
     });
@@ -607,8 +618,7 @@ fn subdirectories_start_from_the_cache_of_their_parent() {
     quit(start_cached(&["."], d.path(), cache.path()));
     let t = start_cached(&["big"], d.path(), cache.path());
     t.wait_for(" f3");
-    assert!(t.was_shown("checking 1 dirs"));
-    t.wait_gone("checking");
+    assert!(t.was_shown("1 directory to check"));
     quit(t);
     // The subdirectory has a cache of its own now.
     assert_eq!(cache_files(cache.path()).len(), 2);
@@ -623,7 +633,7 @@ fn no_cache_neither_reads_nor_writes_one() {
     quit(start_cached(&["."], d.path(), cache.path()));
     let t = start_cached(&["--no-cache", "."], d.path(), cache.path());
     t.wait_for("/big");
-    assert!(!t.was_shown("checking"));
+    assert!(!t.was_shown("Checking"));
     quit(t);
 }
 
@@ -657,16 +667,16 @@ fn damaged_caches_are_reported_and_replaced() {
     let env = [("XDG_CACHE_HOME", cache.path().to_str().unwrap())];
     let t = Tui::spawn_env(&["."], d.path(), 24, 80, &env);
     t.wait_for("Ignoring the cache");
-    t.wait_for("Press any key to continue.");
+    t.wait_for("Press any key to continue");
     let mut t = t;
     t.send(" ");
-    t.wait_for("/big");
-    assert!(!t.was_shown("checking"));
+    t.wait_for("Up to date");
+    assert!(t.was_shown("Scanning"));
+    assert!(!t.was_shown("Checking"));
     quit(t);
     // A good cache took its place.
     let t = start_cached(&["."], d.path(), cache.path());
-    t.wait_for("/big");
-    assert!(t.was_shown("checking"));
+    assert!(t.was_shown("Checking"));
     assert!(!t.was_shown("Ignoring"));
     quit(t);
 }
@@ -684,7 +694,7 @@ fn a_replaced_directory_is_scanned_instead_of_using_its_cache() {
     fs::rename(d.path().join("big2"), d.path().join("big")).unwrap();
     let env = [("XDG_CACHE_HOME", cache.path().to_str().unwrap())];
     let mut t = Tui::spawn_env(&["big"], d.path(), 24, 80, &env);
-    t.wait_for("is not the directory that was cached; scanning it.");
+    t.wait_for("is not the directory that was");
     t.send(" ");
     t.wait_for(" other");
     assert!(!t.screen().contains(" f1"));
@@ -727,4 +737,34 @@ fn changes_show_up_without_privileges() {
     let t = Tui::spawn_shell(line, d.path(), 24, 80);
     t.wait_for("for help");
     live_changes_show_up(t, d.path());
+}
+
+#[test]
+fn the_status_panel_goes_where_asked() {
+    let d = sample();
+    let start = |side: &str| {
+        let t = Tui::spawn(&["--panel", side, "."], d.path(), 24, 80);
+        t.wait_for("Up to date");
+        t
+    };
+    let t = start("top");
+    assert!(t.row(0).starts_with(" Up to date  8 items"));
+    assert_eq!(t.row(3), "─".repeat(80));
+    assert!(t.row(4).starts_with("fastdu "));
+    assert!(t.row(23).starts_with(" Total disk usage:"));
+    quit(t);
+
+    let t = start("left");
+    assert!(t.row(0).starts_with(" Up to date"));
+    assert!(t.row(0).contains("│fastdu "));
+    assert!(t.row(23).contains("│ Total disk usage:"));
+    // Text wraps at words.
+    assert!(t.row(7).starts_with(" everything below is   │"));
+    assert!(t.row(8).starts_with(" read                  │"));
+    quit(t);
+
+    let t = start("right");
+    assert!(t.row(0).starts_with("fastdu "));
+    assert!(t.row(0).contains("│ Up to date"));
+    quit(t);
 }

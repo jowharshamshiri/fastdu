@@ -309,6 +309,10 @@ impl Backend for Fanotify {
         Ok(())
     }
 
+    fn describe(&self) -> &'static str {
+        "whole file system (fanotify)"
+    }
+
     fn changes(&mut self, tree: &Tree) -> io::Result<Vec<Change>> {
         self.gather()?;
         let keys = std::mem::take(&mut self.pending);

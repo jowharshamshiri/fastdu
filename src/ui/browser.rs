@@ -5,8 +5,9 @@ use super::dirlist::{DirList, Row, Sort, SortCol, TopHint};
 use super::screen::{Role, Screen};
 use super::term::Key;
 use crate::cli::{PROGRAM, ReadOnly, VERSION};
-use crate::format::{crop, display_bytes, fmt_mode, fmt_mtime};
+use crate::format::{crop, display_bytes, fmt_mode, fmt_mtime, wrap_words};
 use crate::model::{Flags, Node, NodeId, Tree};
+use std::collections::VecDeque;
 
 /// What the application must do after a key press in the browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +49,8 @@ pub struct Browser {
     show_items: bool,
     show_mtime: bool,
     info: Info,
-    message: Option<String>,
+    /// Messages waiting to be read, the one shown first.
+    messages: VecDeque<String>,
     /// When the cache the tree was loaded from was written.
     cached_since: Option<u64>,
     /// Height of the screen last drawn on.
@@ -64,7 +66,7 @@ impl Default for Browser {
             show_items: false,
             show_mtime: false,
             info: Info::default(),
-            message: None,
+            messages: VecDeque::new(),
             cached_since: None,
             screen_rows: 0,
         }
@@ -117,12 +119,23 @@ pub fn print_size(s: &mut Screen, opts: &ViewOptions, role: Role, bytes: u64) {
 impl Browser {
     /// Starts browsing `dir`.
     pub fn open(&mut self, tree: &mut Tree, dir: NodeId) {
-        self.message = None;
         self.list.open(tree, dir);
     }
 
+    /// Stops browsing: the tree is about to be emptied.
+    pub fn close(&mut self) {
+        self.list.close();
+        self.info = Info::default();
+    }
+
+    /// Shows a message until a key is pressed (after earlier messages).
     pub fn show_message(&mut self, msg: impl Into<String>) {
-        self.message = Some(msg.into());
+        self.messages.push_back(msg.into());
+    }
+
+    /// Whether a message is shown.
+    pub fn has_message(&self) -> bool {
+        !self.messages.is_empty()
     }
 
     /// Records that the tree was loaded from a cache written at `time`.
@@ -160,7 +173,7 @@ impl Browser {
 
     /// Handles a key press. `rows` is the current screen height.
     pub fn key(&mut self, tree: &mut Tree, key: Key, rows: i32, opts: &ViewOptions) -> Action {
-        if self.message.take().is_some() {
+        if self.messages.pop_front().is_some() {
             return Action::None;
         }
         let sel = self.list.selected();
@@ -421,19 +434,10 @@ impl Browser {
 
         s.set(Role::Default);
         s.hline(1, 0, '-', cols);
-        let pending = tree.root().map_or(0, |r| tree[r].pending());
-        let status = (pending > 0)
-            .then(|| format!(" ~ checking {} dirs ", opts.fmt.full(u64::from(pending))));
-        let status_width = status.as_ref().map_or(0, |t| t.len() as i32 + 3);
-        if let Some(text) = &status {
-            s.set(Role::Stale);
-            s.mvaddstr(1, cols - status_width, text);
-            s.set(Role::Default);
-        }
         if let Some(dir) = self.list.dir() {
             let path = tree.path_of(dir);
             let path = display_bytes(&path);
-            let shown = crop(&path, (cols - 8 - status_width).max(0) as usize);
+            let shown = crop(&path, (cols - 8).max(0) as usize);
             s.mvaddstr(1, 3, " ");
             s.set(Role::Dir);
             s.mvaddstr(1, 4, &shown);
@@ -474,14 +478,23 @@ impl Browser {
             }
         }
 
-        if let Some(msg) = &self.message {
-            s.window(6, 60, "Message");
-            s.waddstr(2, 2, &crop(msg, 56));
-            s.waddstr(4, 34, "Press any key to continue");
-        } else if let (true, Some(Row::Node(id))) = (self.info.show, sel) {
+        s.set_cursor(cursor_row + 2, 0);
+    }
+
+    /// Draws the message or the info window over the screen's current
+    /// area (usually all of it, not just the browser's).
+    pub fn draw_popup(&self, s: &mut Screen, tree: &Tree, opts: &ViewOptions) {
+        if let Some(msg) = self.messages.front() {
+            let lines = wrap_words(msg, 56, 6);
+            let height = lines.len() as i32 + 5;
+            s.window(height, 60, "Message");
+            for (i, line) in lines.iter().enumerate() {
+                s.waddstr(2 + i as i32, 2, line);
+            }
+            s.waddstr(height - 2, 33, "Press any key to continue");
+        } else if let (true, Some(Row::Node(id))) = (self.info.show, self.list.selected()) {
             self.draw_info(s, tree, opts, id);
         }
-        s.set_cursor(cursor_row + 2, 0);
     }
 
     fn draw_row(
@@ -787,6 +800,7 @@ mod tests {
     fn render(b: &mut Browser, t: &Tree, o: &ViewOptions, rows: usize, cols: usize) -> Screen {
         let mut s = Screen::new(rows, cols, Theme::new(ColorScheme::Off));
         b.draw(&mut s, t, o);
+        b.draw_popup(&mut s, t, o);
         s
     }
 
@@ -1099,11 +1113,6 @@ mod tests {
         b.open(&mut t, root);
         let o = opts();
         let s = render(&mut b, &t, &o, 24, 80);
-        assert!(
-            trimmed(&s, 1).ends_with(" ~ checking 2 dirs ---"),
-            "{}",
-            trimmed(&s, 1)
-        );
         assert_eq!(trimmed(&s, 2), " ~  1.0 MiB [###########] /big");
         // A directory read on its own is current; the files of an
         // unchecked directory are not.
@@ -1115,7 +1124,6 @@ mod tests {
         // The top level is read: its files are current, `big` is not.
         t.set_verified(root, true);
         let s = render(&mut b, &t, &o, 24, 80);
-        assert!(trimmed(&s, 1).ends_with(" ~ checking 1 dirs ---"));
         assert_eq!(trimmed(&s, 2), " ~  1.0 MiB [###########] /big");
         assert_eq!(trimmed(&s, 3), "e   2.0 KiB [           ] /empty");
         assert_eq!(trimmed(&s, 4), "    1.0 KiB [           ]  small");
@@ -1129,9 +1137,33 @@ mod tests {
 
         t.set_verified(big, true);
         let s = render(&mut b, &t, &o, 24, 80);
-        assert_eq!(trimmed(&s, 1), format!("--- /data {}", "-".repeat(70)));
         assert!(s.row_text(15).contains("Checked: yes"));
         assert!(trimmed(&s, 23).starts_with(" Total disk usage:"));
+    }
+
+    #[test]
+    fn messages_wrap_and_queue() {
+        let (mut t, root) = sample();
+        let mut b = Browser::default();
+        b.open(&mut t, root);
+        let o = opts();
+        let before = b.list.selected();
+        b.show_message("first ".repeat(15).trim_end().to_owned());
+        b.show_message("second");
+        let s = render(&mut b, &t, &o, 24, 80);
+        let text: Vec<String> = (0..24).map(|r| s.row_text(r)).collect();
+        assert!(text.iter().any(|r| r.contains("Message")));
+        // 15 words of 6 columns do not fit in one line of 56.
+        assert_eq!(text.iter().filter(|r| r.contains("first first")).count(), 2);
+        assert_eq!(b.key(&mut t, Key::Down, 24, &o), Action::None);
+        let s = render(&mut b, &t, &o, 24, 80);
+        assert!((0..24).any(|r| s.row_text(r).contains("second")));
+        // The cursor did not move while messages were shown.
+        b.key(&mut t, Key::Char('x'), 24, &o);
+        assert!(!b.has_message());
+        assert_eq!(b.list.selected(), before);
+        assert_eq!(wrap_words("a bb ccc", 4, 5), ["a bb", "ccc"]);
+        assert_eq!(wrap_words("one two three four", 9, 1), ["one t ..."]);
     }
 
     #[test]

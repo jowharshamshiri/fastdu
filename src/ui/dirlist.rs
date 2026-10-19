@@ -64,6 +64,10 @@ pub struct DirList {
     rows: Vec<Row>,
     /// Index into `rows`; meaningless while `rows` is empty.
     cursor: usize,
+    /// The cursor is on the first row and the user has not moved it: it
+    /// stays there while the listing changes (as it fills in during a
+    /// scan), instead of following its item.
+    at_top: bool,
     /// Index of the first row on screen.
     top: Option<usize>,
     max_size: u64,
@@ -85,6 +89,7 @@ impl Default for DirList {
             entries: Vec::new(),
             rows: Vec::new(),
             cursor: 0,
+            at_top: false,
             top: None,
             max_size: 0,
             max_asize: 0,
@@ -151,7 +156,21 @@ impl DirList {
         self.has_parent = tree[dir].parent().is_some();
         self.parent_selected = false;
         self.top = None;
+        self.at_top = false;
         self.reload(tree);
+        self.at_top = self.cursor == 0;
+    }
+
+    /// Closes the open directory: its nodes are about to go away.
+    pub fn close(&mut self) {
+        self.dir = None;
+        self.has_parent = false;
+        self.parent_selected = false;
+        self.entries.clear();
+        self.rows.clear();
+        self.top = None;
+        self.max_size = 0;
+        self.max_asize = 0;
     }
 
     /// Lists the open directory again after the tree changed, keeping the
@@ -210,7 +229,11 @@ impl DirList {
             .max()
             .unwrap_or(0);
 
-        let cursor = self.rows.iter().position(|&r| self.is_selected(tree, r));
+        let cursor = if self.at_top {
+            Some(0)
+        } else {
+            self.rows.iter().position(|&r| self.is_selected(tree, r))
+        };
         for &id in &self.entries {
             tree.set_selected(id, false);
         }
@@ -224,7 +247,9 @@ impl DirList {
         }
     }
 
+    /// Moves the cursor at the user's request.
     fn set_cursor(&mut self, tree: &mut Tree, index: usize) {
+        self.at_top = false;
         if let Some(&old) = self.rows.get(self.cursor) {
             self.set_selected(tree, old, false);
         }
@@ -517,6 +542,25 @@ mod tests {
         l.select_node(&mut t, c);
         assert_eq!(name_of(&t, l.selected()), "c");
         assert_eq!(flagged(&t, d), 1);
+    }
+
+    #[test]
+    fn a_cursor_left_at_the_top_stays_there_while_the_listing_changes() {
+        let (mut t, _, d) = tree_with(&[("a", 1), ("b", 2)]);
+        // A new largest item comes first; the untouched cursor stays on the
+        // first row.
+        let root = t[d].parent().unwrap();
+        let mut l = DirList::default();
+        l.open(&mut t, root);
+        assert_eq!(name_of(&t, l.selected()), "d");
+        add(&mut t, root, "huge", 1000, false);
+        l.reload(&mut t);
+        assert_eq!(name_of(&t, l.selected()), "huge");
+        // Once moved, it follows its item.
+        l.move_by(&mut t, 1);
+        add(&mut t, root, "huger", 2000, false);
+        l.reload(&mut t);
+        assert_eq!(name_of(&t, l.selected()), "d");
     }
 
     #[test]

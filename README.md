@@ -5,9 +5,11 @@ shows which directories use the most space, and lets you browse, inspect and
 delete files from a full-screen interface. Scans can be exported to a JSON or
 binary file and browsed later or on another machine.
 
-Later runs start instantly from a cache of the previous scan and check it
-while you browse, the directory on screen first; changes made while browsing
-show up as they happen (see [Cache and live updates](#cache-and-live-updates)).
+The browser opens at once: directories show up as they are read, the one on
+screen first, and a status panel tells what is being read and how far it got.
+Later runs start from a cache of the previous scan and check it while you
+browse; changes made while browsing show up as they happen (see
+[Cache and live updates](#cache-and-live-updates)).
 
 ```
 fastdu [options] [directory]
@@ -40,10 +42,11 @@ Runs on Linux, macOS and FreeBSD.
 
 | Option | Description |
 | --- | --- |
-| `-0` | No feedback while scanning or importing, except fatal errors. Default when exporting to standard output. |
-| `-1` | A single status line on standard error. Default when exporting to a file. |
-| `-2` | The full-screen interface while scanning. Default otherwise. |
-| `-q` | Update the screen every 2 seconds instead of 10 times a second while scanning. |
+| `-0` | When exporting: no feedback except fatal errors. Default when exporting to standard output. |
+| `-1` | When exporting: a single status line on standard error. Default when exporting to a file. |
+| `-2` | When exporting: a full-screen progress window. |
+| `-q` | Update the screen every 2 seconds instead of 10 times a second while reading. |
+| `--panel SIDE` | Where the status panel goes: `top`, `bottom` (default), `left` or `right`. |
 | `-r` | Read-only: disable deletion. Given twice (`-rr`), also disable the shell. |
 | `--si` | Use powers of 1000 (KB, MB, ...) instead of 1024 (KiB, MiB, ...). |
 | `--confirm-quit` | Ask before quitting, and before aborting a scan. |
@@ -124,11 +127,28 @@ The first character in front of an item means:
 | `e` | Empty directory |
 
 A `~` in the second column (and a dimmed size) marks an item that has not
-been checked yet in this session: its size comes from the cache, or a change
-was reported and it is being read again. The footer starts with `~` while
-anything below the directory on screen is unchecked, and the line under the
-title counts the directories still to check. The info window (`i`) shows
-whether an item is checked, and when the cache it came from was written.
+been read yet in this session: its directory is still to be scanned, its size
+comes from the cache, or a change was reported and it is being read again.
+The footer starts with `~` while anything below the directory on screen is
+unread. The info window (`i`) shows whether an item is checked, and when the
+cache it came from was written.
+
+## Status panel
+
+The panel (at the bottom unless `--panel` says otherwise) shows:
+
+- what is going on: *Loading* (a cache or an imported file, with the items
+  so far), *Scanning* (a first reading, with the directories still to read),
+  *Checking* (cached data or reported changes), *Up to date*, *Imported*, or
+  *Stopped* when the scanned directory can no longer be read;
+- *Reading*: the directory read last;
+- *Here*: how many directories below the one on screen are still to read;
+  they are read first;
+- *watching*: how changes are noticed (see below).
+
+There is no separate scanning screen: the browser opens right away and
+items appear and grow as they are found. Deleting, the shell and checking
+again wait until loaded data is complete.
 
 ## Cache and live updates
 
@@ -138,8 +158,8 @@ options (`-x`, exclusions, `-L`, `-e`...), readable only by you. The 16 most
 recently written caches are kept. A scan of a directory below a cached one
 starts from that cache too.
 
-The next run shows the cached data at once and reads every directory again
-in the background, by the user's focus: the directory on screen first, then
+A first run reads the directories, and a later run checks the cached data,
+in the order of the user's focus: the directory on screen first, then
 the directories shown in it from top to bottom, then directories known to
 have changed, then the rest below the directory on screen (largest first),
 then its parents and their other directories. Moving elsewhere moves the

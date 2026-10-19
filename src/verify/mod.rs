@@ -171,6 +171,8 @@ pub struct Verifier {
     /// Directories reported changed, while a history of changes is being
     /// replayed (see [`Verifier::trust_unreported`]).
     reported: Option<HashSet<NodeRef>>,
+    /// The directory whose reading was applied last.
+    last_read: Option<NodeRef>,
 }
 
 impl Verifier {
@@ -208,6 +210,7 @@ impl Verifier {
             },
             dirty: false,
             reported: None,
+            last_read: None,
         })
     }
 
@@ -289,6 +292,12 @@ impl Verifier {
             tree.set_verified(id, true);
         }
         self.planned_for = None;
+    }
+
+    /// The directory whose reading was applied last, if it is still in the
+    /// tree.
+    pub fn last_read(&self, tree: &Tree) -> Option<NodeId> {
+        self.last_read.and_then(|r| tree.resolve(r))
     }
 
     /// Whether directories are being read.
@@ -477,6 +486,7 @@ impl Verifier {
                     entries,
                 } => {
                     let merged = merge::merge(tree, id, &meta, incomplete, entries);
+                    self.last_read = Some(tree.node_ref(id));
                     if merged.structure {
                         out.structure.push(id);
                         // New directories may belong before the plan.

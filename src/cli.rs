@@ -59,8 +59,12 @@ pub enum Input {
 pub enum Output {
     /// Open the interactive browser.
     Browse,
-    /// Write the scan to a file instead of browsing.
-    Export { file: FileArg, format: ExportFormat },
+    /// Write the scan to a file instead of browsing, with `ui` as feedback.
+    Export {
+        file: FileArg,
+        format: ExportFormat,
+        ui: ScanUi,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +84,7 @@ pub enum CacheChoice {
 
 /// Feedback shown while scanning or importing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Feedback while exporting.
 pub enum ScanUi {
     /// Nothing except fatal errors.
     None,
@@ -87,6 +92,15 @@ pub enum ScanUi {
     Line,
     /// The full-screen interface.
     Full,
+}
+
+/// Where the status panel of the browser goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,13 +123,13 @@ pub enum ReadOnly {
 pub struct Config {
     pub input: Input,
     pub output: Output,
-    pub scan_ui: ScanUi,
     pub update_delay: Duration,
     pub read_only: ReadOnly,
     pub si: bool,
     pub confirm_quit: bool,
     pub extended: bool,
     pub color: ColorScheme,
+    pub panel: PanelSide,
     pub scan: ScanOptions,
     pub cache: CacheChoice,
 }
@@ -154,6 +168,7 @@ enum Opt {
     Threads,
     NoCache,
     CacheDir,
+    Panel,
 }
 
 /// (option, takes an argument, names)
@@ -183,6 +198,7 @@ const OPTIONS: &[(Opt, bool, &[&str])] = &[
     (Opt::Threads, true, &["-t", "--threads"]),
     (Opt::NoCache, false, &["--no-cache"]),
     (Opt::CacheDir, true, &["--cache-dir"]),
+    (Opt::Panel, true, &["--panel"]),
 ];
 
 fn find_option(name: &[u8]) -> Option<(Opt, bool)> {
@@ -294,6 +310,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     let mut confirm_quit = false;
     let mut extended = false;
     let mut color = ColorScheme::Off;
+    let mut panel = PanelSide::Bottom;
     let mut scan = ScanOptions::default();
 
     while let Some(event) = lexer.next() {
@@ -385,32 +402,48 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                     }
                 }
             }
+            Opt::Panel => {
+                let v = value();
+                panel = match v.as_bytes() {
+                    b"top" => PanelSide::Top,
+                    b"bottom" => PanelSide::Bottom,
+                    b"left" => PanelSide::Left,
+                    b"right" => PanelSide::Right,
+                    _ => {
+                        return Err(format!("Unknown --panel option: {}", v.to_string_lossy()));
+                    }
+                }
+            }
         }
     }
 
-    let scan_ui = ui.unwrap_or(match &export {
-        Some((FileArg::Stdio, _)) => ScanUi::None,
-        Some((FileArg::Path(_), _)) => ScanUi::Line,
-        None => ScanUi::Full,
-    });
+    if export.is_none() && ui.is_some() {
+        return Err("Options -0, -1 and -2 only apply to exports (-o, -O)".to_owned());
+    }
     let input = match import {
         Some(file) => Input::Import(file),
         None => Input::Scan(dir.unwrap_or_else(|| PathBuf::from("."))),
     };
     let output = match export {
-        Some((file, format)) => Output::Export { file, format },
+        Some((file, format)) => {
+            let ui = ui.unwrap_or(match file {
+                FileArg::Stdio => ScanUi::None,
+                FileArg::Path(_) => ScanUi::Line,
+            });
+            Output::Export { file, format, ui }
+        }
         None => Output::Browse,
     };
     Ok(Command::Run(Box::new(Config {
         input,
         output,
-        scan_ui,
         update_delay,
         read_only,
         si,
         confirm_quit,
         extended,
         color,
+        panel,
         scan,
         cache,
     })))
@@ -429,7 +462,7 @@ pub fn help_text() -> String {
     line("-o FILE", "Export scanned directory to FILE");
     line("-O FILE", "Export in the faster, compact binary format");
     line("-f FILE", "Import scanned directory from FILE");
-    line("-0,-1,-2", "UI to use when scanning (0=none,2=full-screen)");
+    line("-0,-1,-2", "Feedback when exporting (0=none,2=full-screen)");
     line("--si", "Use base 10 (SI) prefixes instead of base 2");
     line("--exclude PATTERN", "Exclude files that match PATTERN");
     line(
@@ -461,6 +494,10 @@ pub fn help_text() -> String {
     line("--cache-dir DIR", "Keep the scan cache in DIR");
     line("--confirm-quit", "Confirm quitting");
     line("--color SCHEME", "Set color scheme (off/dark)");
+    line(
+        "--panel SIDE",
+        "Status panel at the top/bottom/left/right (default bottom)",
+    );
     s
 }
 
@@ -480,7 +517,7 @@ mod tests {
         let c = run(&[]).unwrap();
         assert_eq!(c.input, Input::Scan(PathBuf::from(".")));
         assert_eq!(c.output, Output::Browse);
-        assert_eq!(c.scan_ui, ScanUi::Full);
+        assert_eq!(c.panel, PanelSide::Bottom);
         assert_eq!(c.update_delay, Duration::from_millis(100));
         assert_eq!(c.read_only, ReadOnly::Off);
         assert!(!c.scan.exclude_firmlinks);
@@ -489,13 +526,13 @@ mod tests {
     #[test]
     fn clustered_short_options_with_trailing_argument() {
         let c = run(&["-1xo-", "/data"]).unwrap();
-        assert_eq!(c.scan_ui, ScanUi::Line);
         assert!(c.scan.same_fs);
         assert_eq!(
             c.output,
             Output::Export {
                 file: FileArg::Stdio,
-                format: ExportFormat::Json
+                format: ExportFormat::Json,
+                ui: ScanUi::Line,
             }
         );
         assert_eq!(c.input, Input::Scan(PathBuf::from("/data")));
@@ -508,17 +545,38 @@ mod tests {
             c.output,
             Output::Export {
                 file: FileArg::Path("file.json".into()),
-                format: ExportFormat::Json
+                format: ExportFormat::Json,
+                ui: ScanUi::Line,
             }
         );
         assert_eq!(c.input, Input::Import(FileArg::Path("in.json".into())));
     }
 
     #[test]
-    fn default_scan_ui_depends_on_export_target() {
-        assert_eq!(run(&["-o", "-"]).unwrap().scan_ui, ScanUi::None);
-        assert_eq!(run(&["-o", "x"]).unwrap().scan_ui, ScanUi::Line);
-        assert_eq!(run(&["-o", "x", "-2"]).unwrap().scan_ui, ScanUi::Full);
+    fn export_feedback_depends_on_the_target() {
+        let ui = |args: &[&str]| match run(args).unwrap().output {
+            Output::Export { ui, .. } => ui,
+            Output::Browse => panic!("not an export"),
+        };
+        assert_eq!(ui(&["-o", "-"]), ScanUi::None);
+        assert_eq!(ui(&["-o", "x"]), ScanUi::Line);
+        assert_eq!(ui(&["-o", "x", "-2"]), ScanUi::Full);
+        // The browser shows its progress in the status panel.
+        assert_eq!(
+            run(&["-1", "."]).unwrap_err(),
+            "Options -0, -1 and -2 only apply to exports (-o, -O)"
+        );
+    }
+
+    #[test]
+    fn panel_side() {
+        assert_eq!(run(&["--panel", "top"]).unwrap().panel, PanelSide::Top);
+        assert_eq!(run(&["--panel=left"]).unwrap().panel, PanelSide::Left);
+        assert_eq!(run(&["--panel", "right"]).unwrap().panel, PanelSide::Right);
+        assert_eq!(
+            run(&["--panel", "middle"]).unwrap_err(),
+            "Unknown --panel option: middle"
+        );
     }
 
     #[test]
@@ -553,10 +611,10 @@ mod tests {
             c.output,
             Output::Export {
                 file: FileArg::Path("out.bin".into()),
-                format: ExportFormat::Binary
+                format: ExportFormat::Binary,
+                ui: ScanUi::Line,
             }
         );
-        assert_eq!(c.scan_ui, ScanUi::Line);
         assert_eq!(
             run(&["-o", "a", "-O", "b"]).unwrap_err(),
             "Options -o and -O cannot be combined"

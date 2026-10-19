@@ -221,6 +221,30 @@ fn take_width(chars: impl Iterator<Item = char>, width: usize) -> Vec<char> {
     out
 }
 
+/// Splits `text` at spaces into lines of at most `width` columns, at most
+/// `max` of them; longer words are cropped.
+pub fn wrap_words(text: &str, width: usize, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        match lines.last_mut() {
+            Some(line) if str_width(line) + 1 + str_width(word) <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(crop(word, width).into_owned()),
+        }
+    }
+    if lines.len() > max {
+        lines.truncate(max);
+        let last = lines.last_mut().expect("max is not 0");
+        while str_width(last) + 4 > width {
+            last.pop();
+        }
+        last.push_str(" ...");
+    }
+    lines
+}
+
 /// Pads a string with spaces on the right up to `width` columns.
 pub fn pad_right(s: &str, width: usize) -> String {
     let w = str_width(s);

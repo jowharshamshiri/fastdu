@@ -157,9 +157,21 @@ impl Cell {
     }
 }
 
+/// A rectangle of the screen: its top-left corner and size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub row: i32,
+    pub col: i32,
+    pub rows: i32,
+    pub cols: i32,
+}
+
 pub struct Screen {
     rows: usize,
     cols: usize,
+    /// Where output goes: positions are relative to it and output outside
+    /// of it is clipped.
+    area: Rect,
     cells: Vec<Cell>,
     theme: Theme,
     role: Role,
@@ -178,6 +190,12 @@ impl Screen {
         Screen {
             rows,
             cols,
+            area: Rect {
+                row: 0,
+                col: 0,
+                rows: rows as i32,
+                cols: cols as i32,
+            },
             cells: vec![Cell::blank(Style::default()); rows * cols],
             theme,
             role: Role::Default,
@@ -189,12 +207,40 @@ impl Screen {
         }
     }
 
+    /// Height of the drawing area.
     pub fn rows(&self) -> i32 {
-        self.rows as i32
+        self.area.rows
     }
 
+    /// Width of the drawing area.
     pub fn cols(&self) -> i32 {
-        self.cols as i32
+        self.area.cols
+    }
+
+    /// The whole screen.
+    pub fn full(&self) -> Rect {
+        Rect {
+            row: 0,
+            col: 0,
+            rows: self.rows as i32,
+            cols: self.cols as i32,
+        }
+    }
+
+    /// Directs output to `area`, which must lie within the screen.
+    pub fn set_area(&mut self, area: Rect) {
+        assert!(
+            area.row >= 0
+                && area.col >= 0
+                && area.rows >= 0
+                && area.cols >= 0
+                && area.row + area.rows <= self.rows as i32
+                && area.col + area.cols <= self.cols as i32,
+            "drawing area {area:?} outside the screen"
+        );
+        self.area = area;
+        self.pos = (0, 0);
+        self.origin = (0, 0);
     }
 
     pub fn cells(&self) -> &[Cell] {
@@ -244,15 +290,21 @@ impl Screen {
 
     pub fn set_cursor(&mut self, row: i32, col: i32) {
         if (0..self.rows()).contains(&row) && (0..self.cols()).contains(&col) {
-            self.cursor = (row as usize, col as usize);
+            self.cursor = (
+                (self.area.row + row) as usize,
+                (self.area.col + col) as usize,
+            );
         }
     }
 
-    /// Writes a symbol of the given width at (row, col), clearing any wide
-    /// character it partially overwrites.
+    /// Writes a symbol of the given width at (row, col) of the area,
+    /// clearing any wide character it partially overwrites.
     fn put(&mut self, row: i32, col: i32, sym: String, width: usize) {
         let style = self.style();
-        let (r, c) = (row as usize, col as usize);
+        let (r, c) = (
+            (self.area.row + row) as usize,
+            (self.area.col + col) as usize,
+        );
         let idx = r * self.cols + c;
         if self.cells[idx].is_continuation() && c > 0 {
             self.cells[idx - 1] = Cell::blank(self.cells[idx - 1].style);
@@ -281,8 +333,9 @@ impl Screen {
             if width == 0 {
                 // Combining mark: attach to the preceding cell.
                 if row_visible && col > 0 && col <= self.cols() {
-                    let mut i = row as usize * self.cols + col as usize - 1;
-                    while self.cells[i].is_continuation() && i > row as usize * self.cols {
+                    let line = (self.area.row + row) as usize * self.cols;
+                    let mut i = line + (self.area.col + col) as usize - 1;
+                    while self.cells[i].is_continuation() && i > line {
                         i -= 1;
                     }
                     self.cells[i].sym.push(ch);
@@ -395,6 +448,30 @@ mod tests {
 
     fn screen(rows: usize, cols: usize) -> Screen {
         Screen::new(rows, cols, Theme::new(ColorScheme::Off))
+    }
+
+    #[test]
+    fn output_stays_inside_the_drawing_area() {
+        let mut s = screen(4, 10);
+        s.set_area(Rect {
+            row: 1,
+            col: 2,
+            rows: 2,
+            cols: 5,
+        });
+        assert_eq!((s.rows(), s.cols()), (2, 5));
+        s.mvaddstr(0, 0, "abcdefgh");
+        s.mvaddstr(1, 3, "xyz");
+        s.mvaddstr(2, 0, "below");
+        s.set_cursor(1, 1);
+        assert_eq!(s.row_text(0), " ".repeat(10));
+        assert_eq!(s.row_text(1), "  abcde   ");
+        assert_eq!(s.row_text(2), "     xy   ");
+        assert_eq!(s.row_text(3), " ".repeat(10));
+        assert_eq!(s.cursor(), (2, 3));
+        s.set_area(s.full());
+        s.mvaddstr(3, 0, "full");
+        assert_eq!(s.row_text(3), "full      ");
     }
 
     #[test]

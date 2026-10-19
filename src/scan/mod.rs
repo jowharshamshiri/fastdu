@@ -18,7 +18,7 @@ use crate::model::{Ext, Flags, Stamp};
 
 pub use exclude::Excludes;
 pub use import::import;
-pub use walk::{DirRead, DirReader, scan};
+pub use walk::{DirRead, DirReader, Root, scan};
 
 /// Options that control a live scan.
 #[derive(Clone, Debug)]

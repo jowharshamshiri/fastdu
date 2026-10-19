@@ -253,6 +253,10 @@ impl FsEvents {
 }
 
 impl Backend for FsEvents {
+    fn describe(&self) -> &'static str {
+        "everything below (FSEvents)"
+    }
+
     fn changes(&mut self, tree: &Tree) -> io::Result<Vec<Change>> {
         let mut out = Vec::new();
         let root = tree.root().expect("watching an empty tree");

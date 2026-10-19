@@ -1,6 +1,6 @@
 //! Deleting the selected item: confirmation, progress and errors.
 
-use super::browse::App;
+use super::browse::{App, draw_main};
 use super::session::INPUT_INTERVAL;
 use super::{AppError, job_error};
 use crate::delete::{Decision, DeleteJob, DeleteMsg, DeletePlan, Outcome};
@@ -51,14 +51,16 @@ impl App {
                 None => {}
             }
             if self.session.draw_due() {
+                let status = self.status();
                 let App {
                     tree,
                     browser,
                     session,
+                    panel,
                     ..
                 } = self;
                 session.frame(&mut |s, o| {
-                    browser.draw(s, tree, o);
+                    draw_main(s, *panel, tree, browser, &status, o);
                     dialogs::draw_delete_progress(s, &current);
                 })?;
             }
@@ -81,7 +83,7 @@ impl App {
         {
             list.select_node(&mut self.tree, n);
         }
-        let rows = self.session.rows()?;
+        let rows = self.browser_rows()?;
         let up = if outcome == Outcome::Aborted {
             TopHint::Keep
         } else {
@@ -93,10 +95,12 @@ impl App {
 
     /// The confirmation dialog; returns whether to go ahead.
     fn confirm(&mut self, target: NodeId) -> Result<bool, AppError> {
+        let status = self.status();
         let App {
             tree,
             browser,
             session,
+            panel,
             ..
         } = self;
         let node = &tree[target];
@@ -104,7 +108,7 @@ impl App {
         let mut choice = dialogs::CONFIRM_NO;
         loop {
             let key = session.wait_key(&mut |s, o| {
-                browser.draw(s, tree, o);
+                draw_main(s, *panel, tree, browser, &status, o);
                 dialogs::draw_delete_confirm(s, tree[target].name(), with_contents, choice);
             })?;
             match dialogs::choose(&mut choice, key) {
@@ -152,16 +156,18 @@ impl App {
     /// The error dialog after a failed deletion.
     fn ask(&mut self, node: NodeId, error: &str, choice: &mut usize) -> Result<Decision, AppError> {
         let path = self.tree.path_of(node);
+        let status = self.status();
         let App {
             tree,
             browser,
             session,
+            panel,
             ..
         } = self;
         loop {
             let selected = *choice;
             let key = session.wait_key(&mut |s, o| {
-                browser.draw(s, tree, o);
+                draw_main(s, *panel, tree, browser, &status, o);
                 dialogs::draw_delete_error(s, &path, error, selected);
             })?;
             match dialogs::choose(choice, key) {

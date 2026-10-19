@@ -7,8 +7,8 @@
 
 mod browse;
 mod delete;
+mod export;
 mod save;
-mod scan;
 mod session;
 mod shell;
 
@@ -16,17 +16,17 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use crate::cache::CacheDir;
-use crate::cli::{Config, ExportFormat, FileArg, Input, Output, ScanUi};
+use crate::cli::{Config, FileArg, Input, Output};
 use crate::errors::strerror;
 use crate::format::{self, NumberFormat};
-use crate::job::{Destination, ScanJob, Source};
-use crate::scan::Outcome;
+use crate::job::{Destination, Source};
+use crate::scan::Root;
 use crate::sys;
 use crate::ui::ViewOptions;
 use crate::ui::screen::Theme;
 
-use browse::Setup;
-use scan::Target;
+use browse::{Setup, Start};
+
 use session::Session;
 
 /// Why the program stops other than by a normal quit.
@@ -63,33 +63,13 @@ pub fn run(cfg: Config) -> Result<(), AppError> {
     format::init_timezone();
     sys::raise_nofile_limit();
 
-    // The export file is opened (and created) before the import is read.
-    let export: Option<(Box<dyn Write + Send>, ExportFormat)> = match &cfg.output {
-        Output::Browse => None,
-        Output::Export { file, format } => Some((
-            match file {
-                FileArg::Stdio => Box::new(io::stdout()),
-                FileArg::Path(p) => {
-                    Box::new(File::create(p).map_err(|e| open_error(&p.to_string_lossy(), &e))?)
-                }
-            },
-            *format,
-        )),
-    };
-    let source = match &cfg.input {
-        Input::Scan(path) => Source::Scan {
-            path: path.clone(),
-            opts: cfg.scan.clone(),
-        },
-        Input::Import(file) => Source::Import {
-            reader: match file {
-                FileArg::Stdio => Box::new(io::stdin()) as Box<dyn Read + Send>,
-                FileArg::Path(p) => {
-                    Box::new(File::open(p).map_err(|e| open_error(&p.to_string_lossy(), &e))?)
-                }
-            },
-            name: file.display().as_bytes().to_vec(),
-        },
+    let opts = ViewOptions {
+        fmt: NumberFormat::from_locale(cfg.si),
+        extended: cfg.extended,
+        read_only: cfg.read_only,
+        imported: matches!(cfg.input, Input::Import(_)),
+        confirm_quit: cfg.confirm_quit,
+        update_delay: cfg.update_delay,
     };
     let dev_tty = matches!(
         cfg.output,
@@ -98,59 +78,66 @@ pub fn run(cfg: Config) -> Result<(), AppError> {
             ..
         }
     ) || matches!(cfg.input, Input::Import(FileArg::Stdio));
-    let opts = ViewOptions {
-        fmt: NumberFormat::from_locale(cfg.si),
-        extended: cfg.extended,
-        read_only: cfg.read_only,
-        imported: source.is_import(),
-        confirm_quit: cfg.confirm_quit,
-        update_delay: cfg.update_delay,
-    };
-    let mut session = Session::new(dev_tty, Theme::new(cfg.color), opts, cfg.scan_ui);
-    if session.scan_ui == ScanUi::Full {
-        session.ensure_terminal()?;
-    }
+    let mut session = Session::new(dev_tty, Theme::new(cfg.color), opts);
 
-    match export {
-        Some((out, format)) => {
+    match cfg.output {
+        Output::Export { file, format, ui } => {
+            // The export file is opened (and created) before the import is
+            // read.
+            let out: Box<dyn Write + Send> = match &file {
+                FileArg::Stdio => Box::new(io::stdout()),
+                FileArg::Path(p) => {
+                    Box::new(File::create(p).map_err(|e| open_error(&p.to_string_lossy(), &e))?)
+                }
+            };
+            let source = match cfg.input {
+                Input::Scan(path) => Source::Scan {
+                    path,
+                    opts: cfg.scan.clone(),
+                },
+                Input::Import(file) => import_source(&file)?,
+            };
             let destination = Destination::Export {
                 out,
                 format,
                 extended: cfg.extended,
                 fingerprint: cfg.scan.fingerprint(cfg.extended),
             };
-            export_run(&mut session, source, destination)
+            export::run(&mut session, source, destination, ui)
         }
-        None => {
-            // Only scans have a cache: imports show what the file says.
-            let cache = match &cfg.input {
-                Input::Scan(_) => CacheDir::locate(&cfg.cache).map_err(AppError::Message)?,
-                Input::Import(_) => None,
+        Output::Browse => {
+            let start = match cfg.input {
+                // Problems with the directory are reported before the
+                // browser opens.
+                Input::Scan(path) => Start::Scan {
+                    root: Root::open(&path).map_err(|e| AppError::Message(format!("{e}.")))?,
+                    cache: CacheDir::locate(&cfg.cache).map_err(AppError::Message)?,
+                },
+                Input::Import(file) => match import_source(&file)? {
+                    Source::Import { reader, name } => Start::Import { reader, name },
+                    _ => unreachable!("an import source"),
+                },
             };
             let setup = Setup {
-                source,
+                start,
                 scan: cfg.scan,
                 extended: cfg.extended,
-                cache,
+                panel: cfg.panel,
             };
             browse::start(session, setup)
         }
     }
 }
 
-fn export_run(
-    session: &mut Session,
-    source: Source,
-    destination: Destination,
-) -> Result<(), AppError> {
-    let loading = source.is_import();
-    let job = ScanJob::spawn(source, destination).map_err(|e| job_error(&e))?;
-    let mut target = Target::export();
-    match scan::drive(session, job, loading, &mut target)? {
-        Outcome::Complete | Outcome::Aborted => Ok(()),
-        Outcome::Failed { path, message } => {
-            scan::report_failure(session, &mut target, &path, &message)?;
-            Err(AppError::Reported)
-        }
-    }
+/// Opens an export to import.
+fn import_source(file: &FileArg) -> Result<Source, AppError> {
+    Ok(Source::Import {
+        reader: match file {
+            FileArg::Stdio => Box::new(io::stdin()) as Box<dyn Read + Send>,
+            FileArg::Path(p) => {
+                Box::new(File::open(p).map_err(|e| open_error(&p.to_string_lossy(), &e))?)
+            }
+        },
+        name: file.display().as_bytes().to_vec(),
+    })
 }

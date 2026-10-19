@@ -54,8 +54,10 @@ trait Backend {
     fn focus(&mut self, _tree: &Tree, _dir: NodeId) -> io::Result<()> {
         Ok(())
     }
-    /// Directories were added to or replaced in the tree.
-    fn tree_changed(&mut self) {}
+    /// Entries of the directories `dirs` were added or replaced.
+    fn tree_changed(&mut self, _tree: &Tree, _dirs: &[NodeId]) -> io::Result<()> {
+        Ok(())
+    }
     /// Takes queued events, to be passed on by the next
     /// [`Backend::changes`].
     fn gather(&mut self) -> io::Result<()> {
@@ -67,6 +69,8 @@ trait Backend {
     }
     /// Changes since the last call.
     fn changes(&mut self, tree: &Tree) -> io::Result<Vec<Change>>;
+    /// What is watched, for the user.
+    fn describe(&self) -> &'static str;
 }
 
 pub struct Watcher {
@@ -171,9 +175,17 @@ impl Watcher {
         self.backend.focus(tree, dir)
     }
 
-    /// Directories were added to or replaced in the tree.
-    pub fn tree_changed(&mut self) {
-        self.backend.tree_changed();
+    /// What is watched, for the user.
+    pub fn describe(&self) -> &'static str {
+        self.backend.describe()
+    }
+
+    /// Entries of the directories `dirs` were added or replaced; new
+    /// directories among them are watched (where watching goes by
+    /// directory) before they are first read, so no change between the
+    /// reading and the watching is missed.
+    pub fn tree_changed(&mut self, tree: &Tree, dirs: &[NodeId]) -> io::Result<()> {
+        self.backend.tree_changed(tree, dirs)
     }
 
     /// The position in the system's change history up to which every

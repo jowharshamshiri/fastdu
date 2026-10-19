@@ -10,8 +10,47 @@ mod sched;
 
 pub use dir::{DirRead, DirReader};
 
+/// The top-level directory of a scan, opened.
+pub struct Root {
+    /// Its canonical path.
+    pub path: Vec<u8>,
+    dir: OwnedFd,
+    meta: Meta,
+}
+
+impl Root {
+    /// Opens the directory at `path` for scanning; the error says what
+    /// failed.
+    pub fn open(path: &Path) -> Result<Root, String> {
+        let msg = |what: &str, e: &std::io::Error| format!("{what}: {}", strerror(e));
+        let real = std::fs::canonicalize(path).map_err(|e| msg("Error obtaining full path", &e))?;
+        let path = real.as_os_str().as_bytes().to_vec();
+        let cpath = CString::new(path.clone()).expect("path contains no NUL");
+        let dir = sys::open_dir(&cpath).map_err(|e| msg("Error changing directory", &e))?;
+        let meta = sys::fstat(dir.as_fd())
+            .map_err(|e| msg("Error obtaining directory information", &e))?;
+        if meta.kind != Kind::Dir {
+            return Err("Not a directory".to_owned());
+        }
+        Ok(Root { path, dir, meta })
+    }
+
+    /// Device and inode number of the directory.
+    pub fn identity(&self) -> (u64, u64) {
+        (self.meta.dev, self.meta.ino)
+    }
+
+    /// The top-level item as a scan with `opts` delivers it, before its
+    /// contents are read.
+    pub fn item(&self, opts: &ScanOptions) -> Item {
+        let mut item = Item::blank(self.path.clone().into());
+        apply_meta(&mut item, &self.meta, opts, self.meta.dev);
+        item
+    }
+}
+
 use std::ffi::CString;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +61,7 @@ use sched::{ListedEntry, Scheduler};
 use super::{Cancel, Item, Outcome, Output, ScanOptions, output_error};
 use crate::errors::strerror;
 use crate::model::Flags;
-use crate::sys::{self, Kind, RawEntry};
+use crate::sys::{self, Kind, Meta, RawEntry};
 
 enum Stop {
     Aborted,
@@ -69,31 +108,22 @@ fn fatal(what: &str, e: &std::io::Error) -> Stop {
 
 impl Emitter<'_> {
     fn run(&mut self, path: &Path, opts: &ScanOptions) -> Result<(), Stop> {
-        let real =
-            std::fs::canonicalize(path).map_err(|e| fatal("Error obtaining full path", &e))?;
-        self.path = real.as_os_str().as_bytes().to_vec();
-        let cpath = CString::new(self.path.clone()).expect("path contains no NUL");
-        let dir = sys::open_dir(&cpath).map_err(|e| fatal("Error changing directory", &e))?;
-        let meta = sys::fstat(dir.as_fd())
-            .map_err(|e| fatal("Error obtaining directory information", &e))?;
-        if meta.kind != Kind::Dir {
-            return Err(Stop::Failed("Not a directory".to_owned()));
-        }
+        let top = Root::open(path).map_err(Stop::Failed)?;
+        self.path.clone_from(&top.path);
         let listed =
-            sys::list_dir(dir.as_fd()).map_err(|e| fatal("Error reading directory", &e))?;
+            sys::list_dir(top.dir.as_fd()).map_err(|e| fatal("Error reading directory", &e))?;
 
         let ctx = Arc::new(Ctx::new(
             opts.clone(),
-            meta.dev,
+            top.meta.dev,
             self.cancel.clone(),
             dir_budget(opts.threads.get()),
         ));
-        let mut root = Item::blank(self.path.clone().into());
+        let mut root = top.item(opts);
         if listed.incomplete {
             root.flags.insert(Flags::ERR);
         }
-        apply_meta(&mut root, &meta, &ctx);
-        let root_dir = root_dir(dir, &ctx);
+        let root_dir = root_dir(top.dir, &ctx);
 
         let sched = Scheduler::new(Arc::clone(&ctx));
         std::thread::scope(|scope| {

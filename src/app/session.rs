@@ -4,7 +4,6 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use super::AppError;
-use crate::cli::ScanUi;
 use crate::ui::ViewOptions;
 use crate::ui::dialogs;
 use crate::ui::screen::{Screen, Theme};
@@ -45,21 +44,18 @@ pub(super) struct Session {
     dev_tty: bool,
     theme: Theme,
     pub opts: ViewOptions,
-    /// How scans and imports give feedback.
-    pub scan_ui: ScanUi,
     ignore_small: bool,
     last_draw: Option<Instant>,
     last_input: Option<Instant>,
 }
 
 impl Session {
-    pub fn new(dev_tty: bool, theme: Theme, opts: ViewOptions, scan_ui: ScanUi) -> Session {
+    pub fn new(dev_tty: bool, theme: Theme, opts: ViewOptions) -> Session {
         Session {
             term: None,
             dev_tty,
             theme,
             opts,
-            scan_ui,
             ignore_small: false,
             last_draw: None,
             last_input: None,
@@ -79,8 +75,10 @@ impl Session {
         self.term.as_mut().expect("terminal is open")
     }
 
-    pub fn rows(&mut self) -> io::Result<i32> {
-        Ok(self.term().size()?.0 as i32)
+    /// The terminal's size as (rows, columns).
+    pub fn size(&mut self) -> io::Result<(i32, i32)> {
+        let (rows, cols) = self.term().size()?;
+        Ok((rows as i32, cols as i32))
     }
 
     /// Draws a complete frame.

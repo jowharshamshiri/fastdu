@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::{Duration, Instant};
 
 use super::{Backend, Change};
 use crate::model::{NodeId, NodeRef, Tree};
@@ -35,9 +34,6 @@ const MAX_BUDGET: usize = 65_536;
 /// kernels that have inotify.
 const DEFAULT_LIMIT: usize = 8192;
 
-/// Least time between placing the watches again after the tree changed.
-const REPLACE_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Size of the event buffer; a multiple of the event alignment.
 const BUFFER: usize = 64 * 1024;
 
@@ -64,10 +60,9 @@ pub struct Inotify {
     budget: usize,
     /// The directory the watches are placed around.
     around: Option<NodeRef>,
-    /// When the watches were last placed.
-    placed: Option<Instant>,
-    /// Directories were added since: new ones may need watches.
-    tree_changed: bool,
+    /// The user's watches ran out: no more are added until the watches are
+    /// placed again.
+    exhausted: bool,
     buf: Vec<u64>,
 }
 
@@ -85,8 +80,7 @@ impl Inotify {
             by_node: HashMap::new(),
             budget: budget(),
             around: None,
-            placed: None,
-            tree_changed: false,
+            exhausted: false,
             buf: vec![0; BUFFER / 8],
         })
     }
@@ -150,40 +144,48 @@ impl Inotify {
         for node in gone {
             self.remove(node)?;
         }
+        self.exhausted = false;
         for node in wanted {
-            if self.by_node.contains_key(&node) {
-                continue;
-            }
             let id = tree
                 .resolve(node)
                 .expect("wanted directories are in the tree");
-            let path = CString::new(tree.path_of(id)).expect("paths contain no NUL");
-            // SAFETY: valid descriptor and NUL-terminated path.
-            let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), MASK) };
-            if wd < 0 {
-                let e = io::Error::last_os_error();
-                match e.raw_os_error() {
-                    // The user's watches are used up: the rest stays
-                    // unwatched.
-                    Some(libc::ENOSPC) => break,
-                    // Gone, replaced, unreadable or too deep: verification
-                    // takes care of it.
-                    Some(
-                        libc::ENOENT
-                        | libc::ENOTDIR
-                        | libc::EACCES
-                        | libc::ENAMETOOLONG
-                        | libc::ELOOP,
-                    ) => continue,
-                    _ => return Err(e),
-                }
+            self.add(tree, id)?;
+            if self.exhausted {
+                break;
             }
-            self.by_wd.entry(wd).or_default().push(node);
-            self.by_node.insert(node, wd);
         }
         self.around = Some(tree.node_ref(dir));
-        self.placed = Some(Instant::now());
-        self.tree_changed = false;
+        Ok(())
+    }
+
+    /// Watches directory `id`, unless it is watched already or the user's
+    /// watches ran out.
+    fn add(&mut self, tree: &Tree, id: NodeId) -> io::Result<()> {
+        let node = tree.node_ref(id);
+        if self.exhausted || self.by_node.contains_key(&node) {
+            return Ok(());
+        }
+        let path = CString::new(tree.path_of(id)).expect("paths contain no NUL");
+        // SAFETY: valid descriptor and NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), MASK) };
+        if wd < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                // The user's watches are used up: the rest stays unwatched.
+                Some(libc::ENOSPC) => {
+                    self.exhausted = true;
+                    Ok(())
+                }
+                // Gone, replaced, unreadable or too deep: verification takes
+                // care of it.
+                Some(
+                    libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENAMETOOLONG | libc::ELOOP,
+                ) => Ok(()),
+                _ => Err(e),
+            };
+        }
+        self.by_wd.entry(wd).or_default().push(node);
+        self.by_node.insert(node, wd);
         Ok(())
     }
 }
@@ -196,17 +198,32 @@ impl Backend for Inotify {
         self.place(tree, dir)
     }
 
-    fn tree_changed(&mut self) {
-        self.tree_changed = true;
+    /// New directories in watched directories are watched, within the
+    /// budget: they are read after this, so nothing changes unseen.
+    fn tree_changed(&mut self, tree: &Tree, dirs: &[NodeId]) -> io::Result<()> {
+        for &dir in dirs {
+            if !self.by_node.contains_key(&tree.node_ref(dir)) {
+                continue;
+            }
+            let children: Vec<NodeId> = tree
+                .children(dir)
+                .filter(|&c| tree[c].flags().is_walkable_dir())
+                .collect();
+            for child in children {
+                if self.by_node.len() >= self.budget {
+                    return Ok(());
+                }
+                self.add(tree, child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn describe(&self) -> &'static str {
+        "around this directory (inotify)"
     }
 
     fn changes(&mut self, tree: &Tree) -> io::Result<Vec<Change>> {
-        if self.tree_changed
-            && self.placed.is_some_and(|t| t.elapsed() >= REPLACE_INTERVAL)
-            && let Some(dir) = self.around.and_then(|r| tree.resolve(r))
-        {
-            self.place(tree, dir)?;
-        }
         let mut changed: Vec<NodeRef> = Vec::new();
         let mut ignored = Vec::new();
         let mut overflow = false;
@@ -282,8 +299,10 @@ impl Backend for Inotify {
 mod tests {
     use super::*;
     use crate::build::collect;
+    use crate::model::{Attach, Flags, NewNode};
     use crate::scan::ScanOptions;
     use std::fs;
+    use std::time::{Duration, Instant};
 
     fn opts() -> ScanOptions {
         ScanOptions {
@@ -362,5 +381,39 @@ mod tests {
             "{names:?}"
         );
         assert!(!names.contains(&"other".to_owned()));
+    }
+
+    #[test]
+    fn new_directories_below_watched_ones_are_watched() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        fs::create_dir_all(p.join("a/b")).unwrap();
+        let mut tree = Tree::new(false);
+        let dir = |t: &mut Tree, at, name: &str| {
+            t.insert(
+                at,
+                NewNode {
+                    name: name.as_bytes().into(),
+                    flags: Flags::DIR,
+                    ..NewNode::default()
+                },
+            )
+        };
+        let root = dir(&mut tree, Attach::Root, p.to_str().unwrap());
+        let mut i = Inotify::start().unwrap();
+        i.focus(&tree, root).unwrap();
+        assert_eq!(i.by_node.len(), 1);
+        // Reading the top level found `a`: it is watched before it is read.
+        let a = dir(&mut tree, Attach::Child(root), "a");
+        i.tree_changed(&tree, &[root]).unwrap();
+        assert!(i.by_node.contains_key(&tree.node_ref(a)));
+        // Beyond the budget nothing is added.
+        let b = dir(&mut tree, Attach::Child(a), "b");
+        i.budget = 2;
+        i.tree_changed(&tree, &[a]).unwrap();
+        assert!(!i.by_node.contains_key(&tree.node_ref(b)));
+        i.budget = 3;
+        i.tree_changed(&tree, &[a]).unwrap();
+        assert!(i.by_node.contains_key(&tree.node_ref(b)));
     }
 }

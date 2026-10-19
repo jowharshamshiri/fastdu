@@ -135,6 +135,10 @@ impl Tui {
         out.windows(text.len()).any(|w| w == text.as_bytes())
     }
 
+    pub fn output_text(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).replace('\x1b', "<ESC>")
+    }
+
     /// Waits until the screen contains `text`.
     pub fn wait_for(&self, text: &str) {
         self.wait_until(&format!("screen to contain {text:?}"), |s| s.contains(text));
