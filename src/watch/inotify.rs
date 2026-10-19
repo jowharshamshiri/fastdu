@@ -1,14 +1,11 @@
-//! inotify: one watch per directory, so only a budget of directories can be
-//! watched. They are placed around the directory on screen: it and its
-//! subdirectories, breadth first and largest first.
+//! inotify: one watch per directory (see [`super::around`]), events read
+//! from a single descriptor.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use super::{Backend, Change};
-use crate::model::{NodeId, NodeRef, Tree};
+use super::around::{Added, Around, Event, PerDir};
 
 const MASK: u32 = libc::IN_CREATE
     | libc::IN_DELETE
@@ -53,184 +50,57 @@ fn budget() -> usize {
 
 pub struct Inotify {
     fd: OwnedFd,
-    /// The directories each watch is for: one directory may be reached by
-    /// several paths (bind mounts), and inotify has one watch per inode.
-    by_wd: HashMap<i32, Vec<NodeRef>>,
-    by_node: HashMap<NodeRef, i32>,
-    budget: usize,
-    /// The directory the watches are placed around.
-    around: Option<NodeRef>,
-    /// The user's watches ran out: no more are added until the watches are
-    /// placed again.
-    exhausted: bool,
     buf: Vec<u64>,
 }
 
-impl Inotify {
-    pub fn start() -> io::Result<Inotify> {
-        // SAFETY: plain system call.
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Inotify {
-            // SAFETY: a new descriptor that nothing else owns.
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            by_wd: HashMap::new(),
-            by_node: HashMap::new(),
-            budget: budget(),
-            around: None,
-            exhausted: false,
-            buf: vec![0; BUFFER / 8],
-        })
+/// Starts watching with inotify.
+pub fn start() -> io::Result<Around<Inotify>> {
+    // SAFETY: plain system call.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-
-    /// The directories to watch around `dir`, at most the budget.
-    fn wanted(&self, tree: &Tree, dir: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut queue = VecDeque::from([dir]);
-        while let Some(id) = queue.pop_front() {
-            if out.len() >= self.budget {
-                break;
-            }
-            out.push(id);
-            let mut children: Vec<NodeId> = tree
-                .children(id)
-                .filter(|&c| tree[c].flags().is_walkable_dir())
-                .collect();
-            children.sort_by_key(|&c| std::cmp::Reverse(tree[c].size()));
-            queue.extend(children);
-        }
-        out
-    }
-
-    fn remove(&mut self, node: NodeRef) -> io::Result<()> {
-        let Some(wd) = self.by_node.remove(&node) else {
-            return Ok(());
-        };
-        let nodes = self
-            .by_wd
-            .get_mut(&wd)
-            .expect("watches are recorded both ways");
-        nodes.retain(|&n| n != node);
-        if nodes.is_empty() {
-            self.by_wd.remove(&wd);
-            // SAFETY: plain system call.
-            if unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) } < 0 {
-                let e = io::Error::last_os_error();
-                // The watch is gone already when its directory is.
-                if e.raw_os_error() != Some(libc::EINVAL) {
-                    return Err(e);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Places the watches around `dir`; returns the directories that were
-    /// not watched before.
-    fn place(&mut self, tree: &Tree, dir: NodeId) -> io::Result<Vec<NodeId>> {
-        let wanted: Vec<NodeRef> = self
-            .wanted(tree, dir)
-            .into_iter()
-            .map(|id| tree.node_ref(id))
-            .collect();
-        let keep: HashSet<NodeRef> = wanted.iter().copied().collect();
-        let gone: Vec<NodeRef> = self
-            .by_node
-            .keys()
-            .filter(|n| !keep.contains(n))
-            .copied()
-            .collect();
-        for node in gone {
-            self.remove(node)?;
-        }
-        self.exhausted = false;
-        let mut added = Vec::new();
-        for node in wanted {
-            let id = tree
-                .resolve(node)
-                .expect("wanted directories are in the tree");
-            if self.add(tree, id)? {
-                added.push(id);
-            }
-            if self.exhausted {
-                break;
-            }
-        }
-        self.around = Some(tree.node_ref(dir));
-        Ok(added)
-    }
-
-    /// Watches directory `id`, unless it is watched already or the user's
-    /// watches ran out; returns whether a watch was added.
-    fn add(&mut self, tree: &Tree, id: NodeId) -> io::Result<bool> {
-        let node = tree.node_ref(id);
-        if self.exhausted || self.by_node.contains_key(&node) {
-            return Ok(false);
-        }
-        let path = CString::new(tree.path_of(id)).expect("paths contain no NUL");
-        // SAFETY: valid descriptor and NUL-terminated path.
-        let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), MASK) };
-        if wd < 0 {
-            let e = io::Error::last_os_error();
-            return match e.raw_os_error() {
-                // The user's watches are used up: the rest stays unwatched.
-                Some(libc::ENOSPC) => {
-                    self.exhausted = true;
-                    Ok(false)
-                }
-                // Gone, replaced, unreadable or too deep: verification takes
-                // care of it.
-                Some(
-                    libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENAMETOOLONG | libc::ELOOP,
-                ) => Ok(false),
-                _ => Err(e),
-            };
-        }
-        self.by_wd.entry(wd).or_default().push(node);
-        self.by_node.insert(node, wd);
-        Ok(true)
-    }
+    let inotify = Inotify {
+        // SAFETY: a new descriptor that nothing else owns.
+        fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        buf: vec![0; BUFFER / 8],
+    };
+    Ok(Around::new(inotify, budget()))
 }
 
-impl Backend for Inotify {
-    fn focus(&mut self, tree: &Tree, dir: NodeId) -> io::Result<Vec<NodeId>> {
-        if self.around == Some(tree.node_ref(dir)) {
-            return Ok(Vec::new());
+impl PerDir for Inotify {
+    type Key = i32;
+    const DESCRIPTION: &'static str = "around this directory (inotify)";
+
+    fn add(&mut self, path: &CStr) -> io::Result<Added<i32>> {
+        // SAFETY: valid descriptor and NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), MASK) };
+        if wd >= 0 {
+            return Ok(Added::Watching(wd));
         }
-        self.place(tree, dir)
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ENOSPC) => Ok(Added::Exhausted),
+            Some(
+                libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENAMETOOLONG | libc::ELOOP,
+            ) => Ok(Added::Skipped),
+            _ => Err(e),
+        }
     }
 
-    /// New directories in watched directories are watched, within the
-    /// budget: they are read after this, so nothing changes unseen.
-    fn tree_changed(&mut self, tree: &Tree, dirs: &[NodeId]) -> io::Result<()> {
-        for &dir in dirs {
-            if !self.by_node.contains_key(&tree.node_ref(dir)) {
-                continue;
-            }
-            let children: Vec<NodeId> = tree
-                .children(dir)
-                .filter(|&c| tree[c].flags().is_walkable_dir())
-                .collect();
-            for child in children {
-                if self.by_node.len() >= self.budget {
-                    return Ok(());
-                }
-                self.add(tree, child)?;
+    fn remove(&mut self, wd: i32) -> io::Result<()> {
+        // SAFETY: plain system call.
+        if unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) } < 0 {
+            let e = io::Error::last_os_error();
+            // The watch is gone already when its directory is.
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(e);
             }
         }
         Ok(())
     }
 
-    fn describe(&self) -> &'static str {
-        "around this directory (inotify)"
-    }
-
-    fn changes(&mut self, tree: &Tree) -> io::Result<Vec<Change>> {
-        let mut changed: Vec<NodeRef> = Vec::new();
-        let mut ignored = Vec::new();
-        let mut overflow = false;
+    fn read(&mut self, out: &mut Vec<Event<i32>>) -> io::Result<()> {
         loop {
             // SAFETY: the buffer is valid for BUFFER bytes.
             let n =
@@ -238,7 +108,7 @@ impl Backend for Inotify {
             if n < 0 {
                 let e = io::Error::last_os_error();
                 match e.raw_os_error() {
-                    Some(libc::EAGAIN) => break,
+                    Some(libc::EAGAIN) => return Ok(()),
                     Some(libc::EINTR) => continue,
                     _ => return Err(e),
                 }
@@ -255,47 +125,17 @@ impl Backend for Inotify {
                 let mask = field(EV_MASK);
                 let len = field(EV_LEN) as usize;
                 off += EV_NAME + len;
-                if mask & libc::IN_Q_OVERFLOW != 0 {
-                    overflow = true;
+                out.push(if mask & libc::IN_Q_OVERFLOW != 0 {
+                    Event::Overflow
                 } else if mask & libc::IN_IGNORED != 0 {
-                    ignored.push(wd);
-                } else if let Some(nodes) = self.by_wd.get(&wd) {
-                    let self_event = mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0;
-                    for &node in nodes {
-                        // A directory that went away changed its parent.
-                        let target = match tree.resolve(node) {
-                            Some(id) if self_event => tree[id].parent().map(|p| tree.node_ref(p)),
-                            Some(_) => Some(node),
-                            None => None,
-                        };
-                        changed.extend(target);
-                    }
-                }
+                    Event::Ended(wd)
+                } else if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+                    Event::SelfGone(wd)
+                } else {
+                    Event::Changed(wd)
+                });
             }
         }
-        for wd in ignored {
-            for node in self.by_wd.remove(&wd).unwrap_or_default() {
-                self.by_node.remove(&node);
-            }
-        }
-        if overflow {
-            // Events of any watched directory may be lost.
-            changed.extend(self.by_node.keys().copied());
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for node in changed {
-            match tree.resolve(node) {
-                Some(id) => {
-                    if seen.insert(node) {
-                        out.push(Change::Dir(id));
-                    }
-                }
-                // Watching a directory that left the tree.
-                None => self.remove(node)?,
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -303,8 +143,10 @@ impl Backend for Inotify {
 mod tests {
     use super::*;
     use crate::build::collect;
+    use crate::model::Tree;
     use crate::model::{Attach, Flags, NewNode};
     use crate::scan::ScanOptions;
+    use crate::watch::{Backend, Change};
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -328,7 +170,7 @@ mod tests {
     }
 
     /// Waits for the kernel to queue the events of what the test just did.
-    fn settle(i: &mut Inotify, tree: &Tree) -> Vec<Change> {
+    fn settle(i: &mut Around<Inotify>, tree: &Tree) -> Vec<Change> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut all = Vec::new();
         loop {
@@ -357,7 +199,7 @@ mod tests {
             .find(|&c| tree[c].name() == b"top")
             .unwrap();
 
-        let mut i = Inotify::start().unwrap();
+        let mut i = start().unwrap();
         i.budget = 3;
         i.focus(&tree, top).unwrap();
         // The budget covers top and its subdirectories, not deeper.
@@ -404,7 +246,7 @@ mod tests {
             )
         };
         let root = dir(&mut tree, Attach::Root, p.to_str().unwrap());
-        let mut i = Inotify::start().unwrap();
+        let mut i = start().unwrap();
         i.focus(&tree, root).unwrap();
         assert_eq!(i.by_node.len(), 1);
         // Reading the top level found `a`: it is watched before it is read.
@@ -435,7 +277,7 @@ mod tests {
                 .unwrap()
         };
         let (a, b) = (child(b"a"), child(b"b"));
-        let mut i = Inotify::start().unwrap();
+        let mut i = start().unwrap();
         i.budget = 1;
         assert_eq!(i.focus(&tree, a).unwrap(), [a]);
         // Watched already: nothing new.

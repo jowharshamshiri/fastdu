@@ -177,6 +177,9 @@ While browsing, changes are reported by the system as they happen:
 - macOS: FSEvents watches everything below the scanned directory. Its
   persistent history also tells, on the next run, which directories changed
   while no browser ran, so only those are read again.
+- FreeBSD: kqueue watches the entries of the directory on screen and the
+  largest directories below it (one descriptor each; files growing in place
+  are found by the background pass).
 
 Once everything is checked, the whole tree is read again slowly in the
 background (one directory at a time, a pass a minute), which catches what no

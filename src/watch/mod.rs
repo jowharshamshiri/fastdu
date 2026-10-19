@@ -7,15 +7,21 @@
 //!   one on screen (it cannot watch whole trees).
 //! - macOS: FSEvents reports every change below the top-level directory,
 //!   including those made while no browser ran (its persistent history).
+//! - FreeBSD: kqueue watches the entries of a budget of directories around
+//!   the one on screen (not files growing in place).
 //!
 //! Elsewhere nothing is watched; changes show up through verification.
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod around;
 #[cfg(target_os = "linux")]
 mod fanotify;
 #[cfg(target_os = "macos")]
 mod fsevents;
 #[cfg(target_os = "linux")]
 mod inotify;
+#[cfg(target_os = "freebsd")]
+mod kqueue;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -151,7 +157,7 @@ impl Watcher {
         if let Some(f) = fanotify::Fanotify::start(root)? {
             return Ok(Some(Box::new(f)));
         }
-        Ok(Some(Box::new(inotify::Inotify::start()?)))
+        Ok(Some(Box::new(inotify::start()?)))
     }
 
     #[cfg(target_os = "macos")]
@@ -159,7 +165,12 @@ impl Watcher {
         Ok(Some(Box::new(fsevents::FsEvents::start(root, since)?)))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "freebsd")]
+    fn backend(_root: &[u8], _since: Option<History>) -> io::Result<Option<Box<dyn Backend>>> {
+        Ok(Some(Box::new(kqueue::start()?)))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     fn backend(_root: &[u8], _since: Option<History>) -> io::Result<Option<Box<dyn Backend>>> {
         Ok(None)
     }
