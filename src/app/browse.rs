@@ -644,15 +644,8 @@ impl App {
         }
         let pending = Verifier::pending(&self.tree);
         let completed = pending == 0 && before > 0;
-        if completed && self.first_pass {
+        if completed {
             self.first_pass = false;
-            // File systems found below are watched too.
-            if let Some(w) = &mut self.watcher
-                && let Err(e) = w.attach(&self.tree)
-            {
-                self.browser.show_message(unwatched(&e));
-                self.watcher = None;
-            }
         }
         let App {
             tree,

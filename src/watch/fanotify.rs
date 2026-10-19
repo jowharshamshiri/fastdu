@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
 use super::{Backend, Change, lookup};
-use crate::model::{NodeRef, Tree};
+use crate::model::{NodeId, NodeRef, Tree};
 
 /// Changes to entries of directories and to the files in them. Changes to
 /// a directory's own entry (a rename, a deletion) are reported to its
@@ -166,6 +166,23 @@ impl Fanotify {
         Ok(())
     }
 
+    /// Watches the file system of directory `id` unless it is watched.
+    fn cover(&mut self, tree: &Tree, id: NodeId) -> io::Result<()> {
+        let dev = tree[id].dev();
+        if self.devices.contains(&dev) {
+            return Ok(());
+        }
+        match self.mark(&tree.path_of(id)) {
+            Ok(()) => Ok(()),
+            // Changes there show up through verification.
+            Err(e) if unsupported(&e) => {
+                self.devices.insert(dev);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The directory a handle refers to, by its path.
     fn path_of_handle(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let fsid: Fsid = [
@@ -219,21 +236,26 @@ impl Backend for Fanotify {
         };
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let dev = tree[id].dev();
-            if !self.devices.contains(&dev) {
-                match self.mark(&tree.path_of(id)) {
-                    Ok(()) => {}
-                    // Changes there show up through verification.
-                    Err(e) if unsupported(&e) => {
-                        self.devices.insert(dev);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            self.cover(tree, id)?;
             stack.extend(
                 tree.children(id)
                     .filter(|&c| tree[c].flags().is_walkable_dir()),
             );
+        }
+        Ok(())
+    }
+
+    /// File systems mounted on directories found by reading `dirs` are
+    /// watched before those directories are read.
+    fn tree_changed(&mut self, tree: &Tree, dirs: &[NodeId]) -> io::Result<()> {
+        for &dir in dirs {
+            let found: Vec<NodeId> = tree
+                .children(dir)
+                .filter(|&c| tree[c].flags().is_walkable_dir())
+                .collect();
+            for c in found {
+                self.cover(tree, c)?;
+            }
         }
         Ok(())
     }
@@ -415,5 +437,50 @@ mod tests {
         }
         let rel = |s: &str| format!("{}{s}", p.display());
         assert_eq!(names, HashSet::from([rel("/a/b/c"), rel("/x")]));
+    }
+
+    #[test]
+    fn file_systems_found_below_are_watched_before_they_are_read() {
+        use crate::model::{Attach, Flags, NewNode};
+        use std::os::unix::fs::MetadataExt;
+        let Some(mut f) = Fanotify::start(b"/").unwrap() else {
+            return;
+        };
+        // `/dev/shm` is a file system of its own, below `/dev`, below `/`.
+        let shm = tempfile::tempdir_in("/dev/shm").unwrap();
+        let dir = |t: &mut Tree, at, name: &[u8], path: &std::path::Path| {
+            t.insert(
+                at,
+                NewNode {
+                    name: name.into(),
+                    flags: Flags::DIR,
+                    dev: fs::metadata(path).unwrap().dev(),
+                    ..NewNode::default()
+                },
+            )
+        };
+        let mut tree = Tree::new(false);
+        let root = dir(&mut tree, Attach::Root, b"/", "/".as_ref());
+        let dev = dir(&mut tree, Attach::Child(root), b"dev", "/dev".as_ref());
+        let shm_dir = dir(&mut tree, Attach::Child(dev), b"shm", "/dev/shm".as_ref());
+        let name = shm.path().file_name().unwrap().as_bytes();
+        let mine = dir(&mut tree, Attach::Child(shm_dir), name, shm.path());
+
+        // Reading `/` found `dev`, reading `dev` found `shm`.
+        f.tree_changed(&tree, &[root]).unwrap();
+        f.tree_changed(&tree, &[dev]).unwrap();
+        assert!(f.devices.contains(&tree[shm_dir].dev()));
+
+        let marked = fsid_of(&fs::File::open("/dev/shm").unwrap().into()).unwrap();
+        if f.mounts.contains_key(&marked) {
+            fs::write(shm.path().join("new"), b"n").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = false;
+            while !seen && Instant::now() < deadline {
+                seen = f.changes(&tree).unwrap().contains(&Change::Dir(mine));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(seen, "a change on the file system found below was reported");
+        }
     }
 }
