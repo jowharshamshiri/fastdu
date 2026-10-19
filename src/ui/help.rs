@@ -39,11 +39,23 @@ const FLAGS: [(&str, &str); 10] = [
     ("~", "Not checked yet: the size may be out of date"),
 ];
 
+/// What the status panel says.
+const PANEL: [(&str, &str); 8] = [
+    ("Loading", "a cache or an imported file is being read"),
+    ("Scanning", "directories are read for the first time"),
+    ("Checking", "cached data or reported changes are read"),
+    ("Up to date", "everything was read in this session"),
+    ("Imported", "data from a file; nothing is read"),
+    ("Stopped", "the directory can no longer be read"),
+    ("Reading", "the directory read last"),
+    ("Here", "directories left below this one (read first)"),
+];
+
 const KEY_LINES: usize = 10;
 const FLAG_LINES: usize = 7;
 
 pub struct Help {
-    /// 1 = keys, 2 = format, 3 = about.
+    /// 1 = keys, 2 = format, 3 = panel, 4 = about.
     page: u8,
     start: usize,
 }
@@ -58,12 +70,12 @@ impl Help {
     /// Handles a key; returns `true` when the help window should close.
     pub fn key(&mut self, key: Key) -> bool {
         match key {
-            Key::Char(c @ '1'..='3') => {
+            Key::Char(c @ '1'..='4') => {
                 self.page = c as u8 - b'0';
                 self.start = 0;
             }
             Key::Right | Key::PageDown | Key::Char('l') => {
-                self.page = (self.page + 1).min(3);
+                self.page = (self.page + 1).min(4);
                 self.start = 0;
             }
             Key::Left | Key::PageUp | Key::Char('h') => {
@@ -94,9 +106,10 @@ impl Help {
         s.set(Role::Default);
         s.addstr(" to close");
 
-        s.tab(30, self.page == 1, 1, "Keys");
-        s.tab(39, self.page == 2, 2, "Format");
-        s.tab(50, self.page == 3, 3, "About");
+        s.tab(22, self.page == 1, 1, "Keys");
+        s.tab(30, self.page == 2, 2, "Format");
+        s.tab(40, self.page == 3, 3, "Panel");
+        s.tab(49, self.page == 4, 4, "About");
 
         match self.page {
             1 => {
@@ -126,6 +139,16 @@ impl Help {
                 }
                 if self.start != FLAGS.len() - FLAG_LINES {
                     s.waddstr(12, 25, "-- more --");
+                }
+            }
+            3 => {
+                s.waddstr(2, 3, "The status panel (--panel top/bottom/left/right):");
+                for (i, (word, desc)) in PANEL.iter().enumerate() {
+                    let line = 4 + i as i32;
+                    s.bold(true);
+                    s.waddstr(line, 3, word);
+                    s.bold(false);
+                    s.waddstr(line, 15, desc);
                 }
             }
             _ => draw_about(s),
@@ -192,7 +215,7 @@ mod tests {
     fn keys_page_scrolls_to_the_end() {
         let mut h = Help::default();
         let text = render(&h);
-        assert!(text[5].contains("1:Keys") && text[5].contains("3:About"));
+        assert!(text[5].contains("1:Keys") && text[5].contains("4:About"));
         assert!(text[7].contains("       up, k  Move cursor up"));
         assert!(text[17].contains("-- more --"));
         for _ in 0..20 {
@@ -210,11 +233,16 @@ mod tests {
         assert!(!h.key(Key::Right));
         assert!(render(&h)[10].contains("!  An error occurred while reading this directory"));
         assert!(!h.key(Key::Char('3')));
+        let text = render(&h);
+        assert!(text[7].contains("The status panel (--panel top/bottom/left/right):"));
+        assert!(text[9].contains("Loading     a cache or an imported file is being read"));
+        assert!(text[16].contains("Here        directories left below this one (read first)"));
+        assert!(!h.key(Key::Char('4')));
         assert!(render(&h)[8].contains("Fast"));
         assert!(!h.key(Key::Right));
-        assert_eq!(h.page, 3);
+        assert_eq!(h.page, 4);
         assert!(!h.key(Key::Char('h')));
-        assert_eq!(h.page, 2);
+        assert_eq!(h.page, 3);
         assert!(h.key(Key::Char('q')));
         assert!(h.key(Key::Other));
     }

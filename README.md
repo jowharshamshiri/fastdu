@@ -146,6 +146,8 @@ The panel (at the bottom unless `--panel` says otherwise) shows:
   they are read first;
 - *watching*: how changes are noticed (see below).
 
+The help window (`?`) explains these on its *Panel* page.
+
 There is no separate scanning screen: the browser opens right away and
 items appear and grow as they are found. Deleting, the shell and checking
 again wait until loaded data is complete.

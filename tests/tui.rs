@@ -80,6 +80,8 @@ fn help_window_pages() {
     t.send("2");
     t.wait_for("Empty directory");
     t.send("3");
+    t.wait_for("directories left below this one (read first)");
+    t.send("4");
     t.wait_for("An interactive disk usage analyzer");
     t.send("q");
     t.wait_gone("fastdu help");
