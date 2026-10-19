@@ -404,6 +404,33 @@ impl Verifier {
             .collect();
     }
 
+    /// Fits the directories found by reading `dir` into the plan, without
+    /// planning again (a scan finds new directories with nearly every
+    /// reading): below the directory on screen they come first, largest
+    /// first, continuing depth first like [`pick`]; elsewhere they come
+    /// after what is planned.
+    fn plan_children(&mut self, tree: &Tree, dir: NodeId) {
+        // Without a plan for the current focus, the next pump plans anew.
+        let Some(focus) = &self.planned_for else {
+            return;
+        };
+        let mut found: Vec<NodeId> = tree
+            .children(dir)
+            .filter(|&c| needs_reading(tree, c))
+            .collect();
+        found.sort_by_key(|&c| std::cmp::Reverse(tree[c].size()));
+        let in_focus =
+            std::iter::successors(Some(dir), |&d| tree[d].parent()).any(|d| d == focus.dir);
+        if in_focus {
+            for &c in found.iter().rev() {
+                self.plan.push_front(tree.node_ref(c));
+            }
+        } else {
+            self.plan
+                .extend(found.into_iter().map(|c| tree.node_ref(c)));
+        }
+    }
+
     /// A request to read `id`, which counts as in flight from now on.
     fn request(&mut self, tree: &Tree, id: NodeId) -> Request {
         let node = tree.node_ref(id);
@@ -489,8 +516,7 @@ impl Verifier {
                     self.last_read = Some(tree.node_ref(id));
                     if merged.structure {
                         out.structure.push(id);
-                        // New directories may belong before the plan.
-                        self.planned_for = None;
+                        self.plan_children(tree, id);
                     }
                     out.updated |= merged.changed;
                     self.dirty |= merged.changed || merged.restamped;

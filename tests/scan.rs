@@ -820,3 +820,48 @@ fn a_complete_history_of_changes_makes_unreported_directories_current() {
     verify_all(&mut t, &mut v, root);
     assert_eq!(describe(&t), describe(&scan_tree(p, &two_threads())));
 }
+
+#[test]
+fn a_fresh_scan_reads_the_directory_on_screen_first() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    fs::create_dir_all(p.join("seen/one/two/three")).unwrap();
+    for i in 0..300 {
+        fs::create_dir_all(p.join(format!("other/{i}"))).unwrap();
+    }
+    let opts = threads(1);
+    // The tree starts as the top-level directory alone, as in the browser.
+    let top = scan::Root::open(p).unwrap();
+    let mut t = Tree::new(true);
+    let mut b = TreeBuilder::cached();
+    b.item(&mut t, top.item(&opts));
+    b.leave();
+    let root = b.finish(&mut t, true).unwrap();
+    let mut v = Verifier::start(&t, &opts, false).unwrap();
+    let focus = |t: &Tree| {
+        let seen = t.children(root).find(|&c| t[c].name() == b"seen");
+        Focus {
+            dir: seen.unwrap_or(root),
+            visible: Vec::new(),
+        }
+    };
+    let mut other_left_when_seen_done = None;
+    loop {
+        v.pump(&t, || focus(&t));
+        if Verifier::pending(&t) == 0 && !v.reading() {
+            break;
+        }
+        v.wait(Duration::from_secs(5));
+        v.collect(&mut t);
+        let seen = focus(&t).dir;
+        if seen != root && t[seen].pending() == 0 && other_left_when_seen_done.is_none() {
+            let other = t.children(root).find(|&c| t[c].name() == b"other").unwrap();
+            other_left_when_seen_done = Some(t[other].pending());
+        }
+    }
+    // `seen` was finished while most of `other` was still to be read: only
+    // the few readings in flight at a time went elsewhere.
+    let left = other_left_when_seen_done.unwrap();
+    assert!(left >= 200, "{left} of 301 directories of `other` left");
+    assert_eq!(describe(&t), describe(&scan_tree(p, &opts)));
+}
