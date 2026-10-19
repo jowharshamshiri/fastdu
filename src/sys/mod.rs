@@ -196,19 +196,36 @@ pub fn open_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
 }
 
 /// Opens a directory by absolute path, also when the path is longer than
-/// the system accepts in one call: then it is opened one component at a
-/// time. Symlinks in the last component are not followed.
+/// the system accepts in one call: then it is opened in pieces of whole
+/// components, each as long as fits. Symlinks in the last component are
+/// not followed.
 pub fn open_dir_path(path: &[u8]) -> io::Result<OwnedFd> {
     assert!(path.first() == Some(&b'/'), "path must be absolute");
-    if path.len() < libc::PATH_MAX as usize {
+    let max = libc::PATH_MAX as usize - 1;
+    if path.len() <= max {
         let cpath = CString::new(path).expect("paths contain no NUL");
-        let fd = open_dir(&cpath)?;
-        return Ok(fd);
+        return open_dir(&cpath);
     }
     let mut dir = open_dir(c"/")?;
-    for part in path.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-        let name = CString::new(part).expect("paths contain no NUL");
-        dir = open_dir_at(std::os::fd::AsFd::as_fd(&dir), &name)?;
+    let mut rest = &path[1..];
+    while !rest.is_empty() {
+        let take = if rest.len() <= max {
+            rest.len()
+        } else {
+            // Names are far shorter than PATH_MAX, so a piece always ends
+            // at a separator.
+            rest[..=max]
+                .iter()
+                .rposition(|&b| b == b'/')
+                .filter(|&i| i > 0)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENAMETOOLONG))?
+        };
+        let piece = CString::new(&rest[..take]).expect("paths contain no NUL");
+        dir = open_dir_at(std::os::fd::AsFd::as_fd(&dir), &piece)?;
+        rest = &rest[take..];
+        while let Some(r) = rest.strip_prefix(b"/") {
+            rest = r;
+        }
     }
     Ok(dir)
 }
@@ -316,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn long_paths_are_opened_component_by_component() {
+    fn long_paths_are_opened_in_pieces() {
         let d = tempfile::tempdir().unwrap();
         let mut path = d.path().to_path_buf();
         // 30 levels of 200-byte names: beyond PATH_MAX.
