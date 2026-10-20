@@ -341,7 +341,9 @@ impl App {
             return Ok(false);
         };
         let start = Instant::now();
+        // Items were added; the progress shown changed.
         let mut applied = false;
+        let mut progressed = false;
         let mut finished = None;
         while start.elapsed() < LOAD_BUDGET {
             let Some(msg) = l.ready.pop_front().or_else(|| l.job.recv(Duration::ZERO)) else {
@@ -357,6 +359,7 @@ impl App {
                 ScanMsg::Progress(report) => {
                     l.items = report.items;
                     l.current = report.current;
+                    progressed = true;
                 }
                 ScanMsg::Finished(outcome) => {
                     finished = Some(outcome);
@@ -395,7 +398,9 @@ impl App {
             self.finish_loading(outcome)?;
             return Ok(true);
         }
-        Ok(applied)
+        // A report on its own changes the panel too: when the input then
+        // stalls (a pipe), nothing else would draw it.
+        Ok(applied || progressed)
     }
 
     /// Drops the data loaded so far; the loading job is cancelled.

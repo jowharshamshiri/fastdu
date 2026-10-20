@@ -182,8 +182,18 @@ pub fn open_dir(path: &CStr) -> io::Result<OwnedFd> {
     })
 }
 
+/// The error of an open with `O_NOFOLLOW` that met a symlink, the same on
+/// every system: `ELOOP`. FreeBSD says `EMLINK` instead.
+pub fn symlink_refused(e: io::Error) -> io::Error {
+    if cfg!(target_os = "freebsd") && e.raw_os_error() == Some(libc::EMLINK) {
+        io::Error::from_raw_os_error(libc::ELOOP)
+    } else {
+        e
+    }
+}
+
 /// Opens the subdirectory `name` of `dir` for reading without following a
-/// symlink in its place.
+/// symlink in its place (`ELOOP` if there is one).
 pub fn open_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     // SAFETY: valid directory fd and NUL-terminated name.
     owned(unsafe {
@@ -193,6 +203,7 @@ pub fn open_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     })
+    .map_err(symlink_refused)
 }
 
 /// Opens the directory at `path`, relative to `dir` (or absolute, with

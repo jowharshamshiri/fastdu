@@ -2,7 +2,9 @@
 
 mod common;
 
+use std::ffi::CString;
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -262,17 +264,66 @@ fn export_with_fd_limit(dir: &std::path::Path, limit: libc::rlim_t) -> (bool, St
     (out.status.success(), String::from_utf8(out.stdout).unwrap())
 }
 
+/// Opens a directory below `dir`.
+fn open_below(dir: &OwnedFd, name: &str) -> OwnedFd {
+    let c = CString::new(name).unwrap();
+    // SAFETY: valid descriptor and NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        )
+    };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: a new descriptor that nothing else owns.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+/// Makes `name` in `dir`.
+fn mkdir_below(dir: &OwnedFd, name: &str) {
+    let c = CString::new(name).unwrap();
+    // SAFETY: valid descriptor and NUL-terminated name.
+    let r = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Makes directories nested in the order of `names` below `base`, one level
+/// at a time, so the whole path may be longer than the system allows in one
+/// call (1024 bytes on FreeBSD). Returns every level, open, deepest last.
+fn nest(base: &std::path::Path, names: impl IntoIterator<Item = String>) -> Vec<OwnedFd> {
+    let mut levels = vec![OwnedFd::from(fs::File::open(base).unwrap())];
+    for name in names {
+        let parent = levels.last().unwrap();
+        mkdir_below(parent, &name);
+        let next = open_below(parent, &name);
+        levels.push(next);
+    }
+    levels
+}
+
 /// A directory is only held open while it still has unread subdirectories,
 /// so a chain far deeper than the descriptor limit needs few descriptors.
 #[test]
 fn deep_chains_need_few_descriptors() {
     let d = tempfile::tempdir().unwrap();
-    let mut path = d.path().to_path_buf();
-    for i in 0..300 {
-        path.push(format!("d{i}"));
-    }
-    fs::create_dir_all(&path).unwrap();
-    fs::write(path.join("leaf"), b"x").unwrap();
+    let levels = nest(d.path(), (0..300).map(|i| format!("d{i}")));
+    let leaf = CString::new("leaf").unwrap();
+    let deepest = levels.last().unwrap();
+    // SAFETY: valid descriptor and NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            deepest.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT,
+            0o644,
+        )
+    };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: a new descriptor that nothing else owns.
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    std::io::Write::write_all(&mut fs::File::from(file), b"x").unwrap();
+    drop(levels);
     let (ok, out) = export_with_fd_limit(d.path(), 24);
     assert!(ok);
     assert!(!out.contains("read_error"), "{out}");
@@ -285,13 +336,17 @@ fn deep_chains_need_few_descriptors() {
 #[test]
 fn running_out_of_descriptors_is_not_fatal() {
     let d = tempfile::tempdir().unwrap();
-    let mut path = d.path().to_path_buf();
-    for i in 0..100 {
-        path.push(format!("d{i}"));
+    // The chain first, the side directories after: on file systems that
+    // list entries in the order they were made, each level's deeper
+    // directory then comes before its unread side directories, so every
+    // level stays open while the chain is read.
+    let levels = nest(d.path(), (0..100).map(|i| format!("d{i}")));
+    for level in &levels[1..] {
         for s in 0..3 {
-            fs::create_dir_all(path.join(format!("side{s}"))).unwrap();
+            mkdir_below(level, &format!("side{s}"));
         }
     }
+    drop(levels);
     let (ok, out) = export_with_fd_limit(d.path(), 10);
     assert!(ok);
     assert!(out.contains("\"read_error\":true"), "{out}");

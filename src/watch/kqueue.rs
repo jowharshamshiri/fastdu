@@ -74,7 +74,7 @@ impl PerDir for Kqueue {
             )
         };
         if fd < 0 {
-            let e = io::Error::last_os_error();
+            let e = sys::symlink_refused(io::Error::last_os_error());
             return match e.raw_os_error() {
                 Some(libc::EMFILE | libc::ENFILE) => Ok(Added::Exhausted),
                 Some(

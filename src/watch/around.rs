@@ -32,7 +32,10 @@ pub(super) enum Event<K> {
     Ended(K),
     /// Events were lost (inotify's queue overflowed; kqueue coalesces
     /// events per directory and loses none).
-    #[cfg_attr(target_os = "freebsd", expect(dead_code, reason = "kqueue loses no events"))]
+    #[cfg_attr(
+        target_os = "freebsd",
+        expect(dead_code, reason = "kqueue loses no events")
+    )]
     Overflow,
 }
 

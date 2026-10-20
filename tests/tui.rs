@@ -730,8 +730,10 @@ fn changes_made_while_browsing_show_up() {
 #[test]
 fn changes_show_up_without_privileges() {
     let d = sample();
+    // On Linux, root watches with fanotify unless CAP_SYS_ADMIN is dropped;
+    // elsewhere watching goes by directory anyway.
     // SAFETY: plain call.
-    let line = if unsafe { libc::geteuid() } == 0 {
+    let line = if cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0 {
         "setpriv --bounding-set -sys_admin --inh-caps -sys_admin fastdu ."
     } else {
         "fastdu ."
