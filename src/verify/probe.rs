@@ -5,10 +5,11 @@
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::Duration;
 
-use crate::model::{NodeId, NodeRef, Stamp, Tree};
+use crate::model::{DirWalk, NodeId, NodeRef, Stamp, Tree};
 use crate::scan::Cancel;
 use crate::sys;
 
@@ -22,29 +23,52 @@ pub struct ProbeEntry {
     pub stamp: Option<Stamp>,
 }
 
-/// The directories of the subtree at `root` with contents, parents first.
-pub fn entries(tree: &Tree, root: NodeId) -> Vec<ProbeEntry> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root, None)];
-    while let Some((id, parent)) = stack.pop() {
-        let index = out.len();
-        out.push(ProbeEntry {
-            node: tree.node_ref(id),
-            parent,
-            name: if parent.is_none() {
-                tree.path_of(id).into_boxed_slice()
-            } else {
-                tree[id].name().into()
-            },
-            stamp: tree.stamp(id),
-        });
-        stack.extend(
-            tree.children(id)
-                .filter(|&c| tree[c].flags().is_walkable_dir())
-                .map(|c| (c, Some(index))),
-        );
+/// Collects the entries of the directories of a subtree that are not
+/// excluded, in steps (huge trees take long).
+pub struct Entries {
+    walk: DirWalk<Option<usize>>,
+    list: Vec<ProbeEntry>,
+}
+
+impl Entries {
+    pub fn new(tree: &Tree, root: NodeId) -> Entries {
+        Entries {
+            walk: DirWalk::new(tree, root, None),
+            list: Vec::new(),
+        }
     }
-    out
+
+    /// Collects for about `budget`; returns whether all are collected.
+    pub fn step(&mut self, tree: &Tree, budget: Duration) -> bool {
+        let list = &mut self.list;
+        let Ok(done) = self.walk.step(tree, budget, |id, parent| {
+            let index = list.len();
+            list.push(ProbeEntry {
+                node: tree.node_ref(id),
+                parent,
+                name: if parent.is_none() {
+                    tree.path_of(id).into_boxed_slice()
+                } else {
+                    tree[id].name().into()
+                },
+                stamp: tree.stamp(id),
+            });
+            Ok::<_, std::convert::Infallible>(Some(index))
+        });
+        done
+    }
+
+    pub fn into_list(self) -> Vec<ProbeEntry> {
+        self.list
+    }
+}
+
+/// The entries of the subtree at `root`, all at once.
+#[cfg(test)]
+pub fn entries(tree: &Tree, root: NodeId) -> Vec<ProbeEntry> {
+    let mut e = Entries::new(tree, root);
+    while !e.step(tree, Duration::MAX) {}
+    e.into_list()
 }
 
 pub enum ProbeMsg {
@@ -55,17 +79,26 @@ pub enum ProbeMsg {
 
 pub struct Probe {
     rx: Receiver<ProbeMsg>,
+    /// Where the entries to check go, until they are given.
+    entries: Option<Sender<Vec<ProbeEntry>>>,
     cancel: Cancel,
 }
 
 impl Probe {
-    pub fn spawn(entries: Vec<ProbeEntry>) -> io::Result<Probe> {
+    /// Starts the probe's thread, which waits for the entries to check
+    /// ([`Probe::check`]).
+    pub fn spawn() -> io::Result<Probe> {
         let (tx, rx) = mpsc::channel();
+        let (entries_tx, entries_rx) = mpsc::channel::<Vec<ProbeEntry>>();
         let cancel = Cancel::new();
         let job_cancel = cancel.clone();
         thread::Builder::new()
             .name("fastdu-probe".to_owned())
             .spawn(move || {
+                // Without entries the probe was dropped: nothing to do.
+                let Ok(entries) = entries_rx.recv() else {
+                    return;
+                };
                 let changed = run(&entries, &job_cancel, &mut |batch| {
                     let _ = tx.send(ProbeMsg::Changed(batch));
                 });
@@ -73,7 +106,18 @@ impl Probe {
                 let _ = tx.send(ProbeMsg::Changed(changed));
                 let _ = tx.send(ProbeMsg::Done);
             })?;
-        Ok(Probe { rx, cancel })
+        Ok(Probe {
+            rx,
+            entries: Some(entries_tx),
+            cancel,
+        })
+    }
+
+    /// Starts checking `entries`.
+    pub fn check(&mut self, entries: Vec<ProbeEntry>) {
+        let tx = self.entries.take().expect("entries are given once");
+        tx.send(entries)
+            .expect("the probe thread waits for its entries");
     }
 
     /// The next message, if one is ready; `None` also after `Done`.

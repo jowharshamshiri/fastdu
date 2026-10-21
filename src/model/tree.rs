@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Index;
+use std::time::{Duration, Instant};
 
 use super::{Ext, Flags, Stamp, size_add, size_sub};
 
@@ -201,6 +202,55 @@ impl Iterator for Children<'_> {
         let id = self.next?;
         self.next = self.tree[id].next.get();
         Some(id)
+    }
+}
+
+/// A walk over the directories of a subtree that are not excluded, parents
+/// first, done in steps of bounded length. The tree may change between
+/// steps: directories removed meanwhile are skipped with everything below
+/// them. Each directory gets a value made from its parent's.
+pub struct DirWalk<T> {
+    stack: Vec<(NodeRef, T)>,
+}
+
+/// How many directories are visited between looks at the clock.
+const WALK_CHECK: u32 = 64;
+
+impl<T: Clone> DirWalk<T> {
+    /// A walk from `root`, which gets `value`.
+    pub fn new(tree: &Tree, root: NodeId, value: T) -> DirWalk<T> {
+        DirWalk {
+            stack: vec![(tree.node_ref(root), value)],
+        }
+    }
+
+    /// Visits directories for about `budget`; `visit` gets each one with
+    /// its parent's value and returns the value for its children. Returns
+    /// whether the walk is complete.
+    pub fn step<E>(
+        &mut self,
+        tree: &Tree,
+        budget: Duration,
+        mut visit: impl FnMut(NodeId, T) -> Result<T, E>,
+    ) -> Result<bool, E> {
+        let start = Instant::now();
+        let mut visited = 0u32;
+        while let Some((node, value)) = self.stack.pop() {
+            let Some(id) = tree.resolve(node) else {
+                continue;
+            };
+            let below = visit(id, value)?;
+            self.stack.extend(
+                tree.children(id)
+                    .filter(|&c| tree[c].flags.is_walkable_dir())
+                    .map(|c| (tree.node_ref(c), below.clone())),
+            );
+            visited += 1;
+            if visited.is_multiple_of(WALK_CHECK) && start.elapsed() >= budget {
+                break;
+            }
+        }
+        Ok(self.stack.is_empty())
     }
 }
 
@@ -624,7 +674,7 @@ impl Tree {
     /// Replaces the data of a file (or other non-directory) with a newer
     /// reading of it. Returns the node that now represents the item: the
     /// same one, unless its hard-link identity changed, in which case it is
-    /// re-inserted (keeping the cursor mark).
+    /// re-inserted.
     pub fn update_leaf(&mut self, id: NodeId, new: NewNode) -> NodeId {
         let node = &self[id];
         assert!(
@@ -634,11 +684,8 @@ impl Tree {
         let parent = node.parent().expect("files have a parent");
         let in_place = !node.flags.contains(Flags::HLNKC) && !new.flags.contains(Flags::HLNKC);
         if !in_place {
-            let selected = node.flags.contains(Flags::SELECTED);
             self.remove_subtree(id);
-            let id = self.insert(Attach::Child(parent), new);
-            self.set_selected(id, selected);
-            return id;
+            return self.insert(Attach::Child(parent), new);
         }
         let (old_size, old_asize, old_err) =
             (node.size, node.asize, node.flags.contains(Flags::ERR));
@@ -649,14 +696,12 @@ impl Tree {
             n.asize = size_add(size_sub(n.asize, old_asize), new.asize);
             cur = n.parent();
         }
-        let selected = self[id].flags.contains(Flags::SELECTED);
         let n = self.node_mut(id);
         n.size = new.size;
         n.asize = new.asize;
         n.ino = new.ino;
         n.dev = new.dev;
         n.flags = new.flags;
-        n.flags.set(Flags::SELECTED, selected);
         self.set_ext(id, new.ext);
         self.after_flags_change(id, old_err);
         self.refresh_latest(Some(parent));
@@ -689,7 +734,7 @@ impl Tree {
             },
         );
         let n = self.node_mut(id);
-        let kept = n.flags & (Flags::SERR | Flags::SELECTED | Flags::VERIFIED);
+        let kept = n.flags & (Flags::SERR | Flags::VERIFIED);
         n.flags = new.flags | kept;
         n.ino = new.ino;
         n.dev = new.dev;
@@ -789,10 +834,6 @@ impl Tree {
         }
         out
     }
-
-    pub fn set_selected(&mut self, id: NodeId, on: bool) {
-        self.node_mut(id).flags.set(Flags::SELECTED, on);
-    }
 }
 
 #[cfg(test)]
@@ -823,6 +864,73 @@ mod tests {
             dev: 1,
             ..named(name, Flags::FILE | Flags::HLNKC, size, asize)
         }
+    }
+
+    #[test]
+    fn directory_walks_go_in_steps_and_skip_what_was_removed() {
+        let mut t = Tree::new(false);
+        let root = t.insert(Attach::Root, dir("/r", 0));
+        for i in 0..300 {
+            let d = t.insert(Attach::Child(root), dir(&format!("d{i}"), 0));
+            let below = t.insert(Attach::Child(d), dir("below", 0));
+            t.insert(Attach::Child(below), file("f", 1, 1));
+        }
+        t.insert(
+            Attach::Child(root),
+            named("skipped", Flags::DIR | Flags::EXL, 0, 0),
+        );
+        let mut walk = DirWalk::new(&t, root, 0u32);
+        let mut seen: Vec<(String, u32)> = Vec::new();
+        let mut visit = |t: &Tree| {
+            let mut seen = std::mem::take(&mut seen);
+            let done = walk
+                .step(t, Duration::ZERO, |id, depth| {
+                    seen.push((String::from_utf8_lossy(&t.path_of(id)).into_owned(), depth));
+                    Ok::<_, ()>(depth + 1)
+                })
+                .unwrap();
+            (done, seen)
+        };
+        // A step with no time left still makes progress, but not all of it.
+        let (done, first) = visit(&t);
+        assert!(!done && !first.is_empty());
+        // A directory removed before the walk reaches it is skipped.
+        let gone = t
+            .children(root)
+            .filter(|&c| t[c].flags.is_walkable_dir())
+            .find(|&c| {
+                let path = String::from_utf8_lossy(&t.path_of(c)).into_owned();
+                !first.iter().any(|(p, _)| p.starts_with(&path))
+            })
+            .unwrap();
+        let gone_path = String::from_utf8_lossy(&t.path_of(gone)).into_owned() + "/";
+        t.remove_subtree(gone);
+        let mut all = first;
+        loop {
+            let (done, more) = visit(&t);
+            all.extend(more);
+            if done {
+                break;
+            }
+        }
+        // Every other directory once, with its depth, parents first.
+        assert_eq!(all.len(), 1 + 299 * 2);
+        assert_eq!(all[0], ("/r".to_owned(), 0));
+        for (i, (path, depth)) in all.iter().enumerate() {
+            assert_eq!(*depth as usize, path.matches('/').count() - 1, "{path}");
+            if let Some(parent) = path
+                .rsplit_once('/')
+                .map(|(p, _)| p)
+                .filter(|p| !p.is_empty())
+            {
+                assert!(all[..i].iter().any(|(p, _)| p == parent), "{path}");
+            }
+        }
+        let gone_dir = gone_path.trim_end_matches('/');
+        assert!(
+            !all.iter()
+                .any(|(p, _)| p.contains("skipped") || p == gone_dir || p.starts_with(&gone_path))
+        );
     }
 
     fn totals(t: &Tree, id: NodeId) -> (u64, u64, u64) {
@@ -1094,14 +1202,12 @@ mod tests {
         let root = t.insert(Attach::Root, dir("/r", 10));
         let a = t.insert(Attach::Child(root), dir("a", 10));
         let f = t.insert(Attach::Child(a), file("f", 100, 90));
-        t.set_selected(f, true);
         let r = t.node_ref(f);
         let same = t.update_leaf(f, file("f", 4000, 3500));
         assert_eq!(same, f);
         assert_eq!(t.resolve(r), Some(f));
         assert_eq!(totals(&t, a), (4010, 3510, 1));
         assert_eq!(totals(&t, root), (4020, 3520, 2));
-        assert!(t[f].flags().contains(Flags::SELECTED));
         // An unreadable item marks its ancestors, and the mark goes away
         // when it is readable again.
         let mut bad = file("f", 0, 0);
@@ -1120,13 +1226,12 @@ mod tests {
         let a = t.insert(Attach::Child(root), dir("a", 0));
         t.insert(Attach::Child(a), link("x1", 5, 100, 100));
         let x2 = t.insert(Attach::Child(root), link("x2", 5, 100, 100));
-        t.set_selected(x2, true);
         let old = t.node_ref(x2);
         assert_eq!(totals(&t, root), (100, 100, 3));
         // x2 is now a file of its own.
         let new = t.update_leaf(x2, file("x2", 30, 30));
         assert_eq!(totals(&t, root), (130, 130, 3));
-        assert!(t[new].flags().contains(Flags::SELECTED));
+        assert!(!t[new].flags().contains(Flags::HLNKC));
         // The old handle no longer resolves, even though the slot was reused.
         assert_eq!(new, x2);
         assert_eq!(t.resolve(old), None);

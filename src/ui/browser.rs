@@ -1,28 +1,43 @@
-//! The file browser: drawing of the listing and handling of its keys.
+//! The file browser: drawing of the open directory's listing and handling
+//! of its keys. It works on the listing snapshot alone; what needs the tree
+//! (opening a directory, sorting, deleting) it asks for with an [`Action`].
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use super::ViewOptions;
-use super::dirlist::{DirList, Row, Sort, SortCol, TopHint};
+use super::dirlist::{DirView, Row, TopHint};
+use super::listing::{Entry, Listing, Sort, SortCol};
 use super::screen::{Role, Screen};
 use super::term::Key;
 use crate::cli::{PROGRAM, ReadOnly, VERSION};
 use crate::format::{crop, display_bytes, fmt_mode, fmt_mtime, wrap_words};
-use crate::model::{Flags, Node, NodeId, Tree};
-use std::collections::VecDeque;
+use crate::model::{Flags, NodeRef};
 
 /// What the application must do after a key press in the browser.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
     Quit,
     ConfirmQuit,
     Help,
-    Refresh(NodeId),
+    /// Show this directory (a child of the open one, or its parent).
+    Open(NodeRef),
+    /// List the open directory in this order.
+    Sort(Sort),
+    /// List the open directory with or without hidden items.
+    Hide(bool),
+    Refresh(NodeRef),
     Delete {
-        target: NodeId,
+        target: Entry,
         /// The row to select once the target is gone.
-        next: Option<NodeId>,
+        next: Option<NodeRef>,
     },
-    Shell(NodeId),
+    /// Run a shell in the open directory.
+    Shell,
+    /// The info window shows the other links of this file: their paths
+    /// are needed (see [`Browser::set_links`]).
+    Links(NodeRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +58,7 @@ struct Info {
 }
 
 pub struct Browser {
-    pub list: DirList,
+    pub view: DirView,
     graph: Graph,
     show_asize: bool,
     show_items: bool,
@@ -55,12 +70,19 @@ pub struct Browser {
     cached_since: Option<u64>,
     /// Height of the screen last drawn on.
     screen_rows: i32,
+    /// Where the cursor was in each directory left, to put it back there.
+    remembered: HashMap<NodeRef, NodeRef>,
+    /// After a deletion: the deleted item, and the row to select once it is
+    /// gone from the listing.
+    after_delete: Option<(NodeRef, Option<NodeRef>)>,
+    /// The paths of a file's other links, once asked for and known.
+    links: Option<(NodeRef, Vec<Vec<u8>>)>,
 }
 
 impl Default for Browser {
     fn default() -> Browser {
         Browser {
-            list: DirList::default(),
+            view: DirView::default(),
             graph: Graph::Bar,
             show_asize: false,
             show_items: false,
@@ -69,13 +91,16 @@ impl Default for Browser {
             messages: VecDeque::new(),
             cached_since: None,
             screen_rows: 0,
+            remembered: HashMap::new(),
+            after_delete: None,
+            links: None,
         }
     }
 }
 
 /// The flag character in front of an item.
-fn flag_char(node: &Node) -> char {
-    let f = node.flags();
+fn flag_char(e: &Entry) -> char {
+    let f = e.flags;
     if f.contains(Flags::EXL) {
         '<'
     } else if f.contains(Flags::ERR) {
@@ -92,7 +117,7 @@ fn flag_char(node: &Node) -> char {
         'H'
     } else if !f.intersects(Flags::FILE | Flags::DIR) {
         '@'
-    } else if node.is_dir() && !node.has_children() {
+    } else if e.is_dir() && !e.has_children {
         'e'
     } else {
         ' '
@@ -117,15 +142,54 @@ pub fn print_size(s: &mut Screen, opts: &ViewOptions, role: Role, bytes: u64) {
 }
 
 impl Browser {
-    /// Starts browsing `dir`.
-    pub fn open(&mut self, tree: &mut Tree, dir: NodeId) {
-        self.list.open(tree, dir);
+    /// Shows a listing made by the engine: a newer one of the open
+    /// directory, or the one of a directory opened.
+    pub fn show(&mut self, listing: Arc<Listing>) {
+        let same = self
+            .view
+            .listing()
+            .is_some_and(|l| l.dir.node == listing.dir.node);
+        if same {
+            self.view.update(listing);
+        } else {
+            let remembered = self.remembered.get(&listing.dir.node).copied();
+            self.view.open(listing, remembered);
+            self.info = Info::default();
+        }
+        // Once the deleted item is no longer listed, the cursor goes to the
+        // item chosen for after it.
+        if let Some((target, next)) = self.after_delete
+            && self
+                .view
+                .listing()
+                .is_some_and(|l| l.position(target).is_none())
+        {
+            if let Some(next) = next {
+                self.view.select(next);
+            }
+            self.after_delete = None;
+        }
+        if self.view.selected_entry().is_none() {
+            self.info = Info::default();
+        }
     }
 
-    /// Stops browsing: the tree is about to be emptied.
+    /// Forgets the listing: the tree was emptied.
     pub fn close(&mut self) {
-        self.list.close();
+        self.view.close();
         self.info = Info::default();
+    }
+
+    /// After deleting `target`, the cursor goes to `next` once the target
+    /// is no longer listed.
+    pub fn select_after_delete(&mut self, target: NodeRef, next: Option<NodeRef>) {
+        self.after_delete = Some((target, next));
+    }
+
+    /// The paths of `node`'s other links, as asked for with
+    /// [`Action::Links`].
+    pub fn set_links(&mut self, node: NodeRef, paths: Vec<Vec<u8>>) {
+        self.links = Some((node, paths));
     }
 
     /// Shows a message until a key is pressed (after earlier messages).
@@ -145,57 +209,64 @@ impl Browser {
 
     /// The directories among the rows on screen (as last drawn), top to
     /// bottom.
-    pub fn visible_dirs(&self, tree: &Tree) -> Vec<NodeId> {
-        self.list
+    pub fn visible_dirs(&self) -> Vec<NodeRef> {
+        self.view
             .visible_rows((self.screen_rows - 3).max(0) as usize)
-            .iter()
-            .filter_map(|&r| match r {
-                Row::Node(id) if tree[id].is_dir() => Some(id),
-                _ => None,
-            })
+            .into_iter()
+            .filter_map(|r| self.view.entry(r))
+            .filter(|e| e.is_dir())
+            .map(|e| e.node)
             .collect()
     }
 
-    fn reset_info(&mut self) {
-        self.info = Info::default();
+    fn links_of(&self, node: NodeRef) -> Option<&[Vec<u8>]> {
+        match &self.links {
+            Some((n, paths)) if *n == node => Some(paths),
+            _ => None,
+        }
     }
 
-    fn sort_by(&mut self, tree: &mut Tree, col: SortCol, default_desc: bool, rows: i32) {
-        let cur = self.list.sort();
+    fn sort_by(&mut self, col: SortCol, default_desc: bool) -> Action {
+        self.info.show = false;
+        let Some(cur) = self.view.listing().map(|l| l.sort) else {
+            return Action::None;
+        };
         let desc = if cur.col == col {
             !cur.desc
         } else {
             default_desc
         };
-        self.list.set_sort(tree, Sort { col, desc, ..cur }, rows);
-        self.info.show = false;
+        Action::Sort(Sort { col, desc, ..cur })
     }
 
-    /// Handles a key press. `rows` is the current screen height.
-    pub fn key(&mut self, tree: &mut Tree, key: Key, rows: i32, opts: &ViewOptions) -> Action {
+    /// Handles a key press. `rows` is the browser's height on screen.
+    pub fn key(&mut self, key: Key, rows: i32, opts: &ViewOptions) -> Action {
         if self.messages.pop_front().is_some() {
             return Action::None;
         }
-        let sel = self.list.selected();
-        let links = match sel {
-            Some(Row::Node(id)) => tree.other_links(id).len(),
-            _ => 0,
-        };
-        let action = if self.info.show && sel.is_some() && self.info_key(key, links) {
+        let links = self.view.selected_entry().map_or(0, |e| e.other_links);
+        let action = if self.info.show
+            && self.view.selected_entry().is_some()
+            && self.info_key(key, links)
+        {
             Action::None
         } else {
-            self.browse_key(tree, key, rows, opts, sel)
+            self.browse_key(key, rows, opts)
         };
 
-        let sel = self.list.selected();
-        match sel {
-            Some(Row::Node(id)) if self.info.show => {
-                if tree.other_links(id).is_empty() {
+        match self.view.selected_entry() {
+            Some(e) if self.info.show => {
+                if e.other_links == 0 {
                     self.info.page = 0;
                     self.info.start = 0;
+                } else if self.info.page == 1
+                    && action == Action::None
+                    && self.links_of(e.node).is_none()
+                {
+                    return Action::Links(e.node);
                 }
             }
-            _ => self.reset_info(),
+            _ => self.info = Info::default(),
         }
         action
     }
@@ -235,98 +306,106 @@ impl Browser {
         }
     }
 
-    fn move_cursor(&mut self, tree: &mut Tree, offset: i64, hint: TopHint, rows: i32) {
-        self.list.move_by(tree, offset);
-        self.list.top(hint, rows);
+    fn move_cursor(&mut self, offset: i64, hint: TopHint, rows: i32) {
+        self.view.move_by(offset);
+        self.view.top(hint, rows);
         self.info.start = 0;
     }
 
-    fn browse_key(
-        &mut self,
-        tree: &mut Tree,
-        key: Key,
-        rows: i32,
-        opts: &ViewOptions,
-        sel: Option<Row>,
-    ) -> Action {
+    /// Opens `dir`, remembering where the cursor is in the directory left.
+    fn open(&mut self, dir: NodeRef) -> Action {
+        self.info.show = false;
+        if let Some(l) = self.view.listing() {
+            let here = l.dir.node;
+            if let Some(e) = self.view.selected_entry() {
+                self.remembered.insert(here, e.node);
+            }
+            // Going up, the cursor lands on the directory left.
+            if l.parent == Some(dir) {
+                self.remembered.insert(dir, here);
+            }
+        }
+        Action::Open(dir)
+    }
+
+    fn browse_key(&mut self, key: Key, rows: i32, opts: &ViewOptions) -> Action {
         let page = i64::from(rows - 3);
+        let Some(l) = self.view.listing() else {
+            return match key {
+                Key::Char('q') if opts.confirm_quit => Action::ConfirmQuit,
+                Key::Char('q') => Action::Quit,
+                Key::Char('?') => Action::Help,
+                _ => Action::None,
+            };
+        };
+        let (sort, hide, dir, parent) = (l.sort, l.hide, l.dir.node, l.parent);
         match key {
-            Key::Up | Key::Char('k') => self.move_cursor(tree, -1, TopHint::Up, rows),
-            Key::Down | Key::Char('j') => self.move_cursor(tree, 1, TopHint::Down, rows),
+            Key::Up | Key::Char('k') => self.move_cursor(-1, TopHint::Up, rows),
+            Key::Down | Key::Char('j') => self.move_cursor(1, TopHint::Down, rows),
             Key::Home => {
-                self.list.move_by(tree, i64::MIN);
-                self.list.top(TopHint::Keep, rows);
+                self.view.move_by(i64::MIN);
+                self.view.top(TopHint::Keep, rows);
                 self.info.start = 0;
             }
-            Key::End => self.move_cursor(tree, 1 << 30, TopHint::Down, rows),
-            Key::PageUp => self.move_cursor(tree, -page, TopHint::Up, rows),
-            Key::PageDown => self.move_cursor(tree, page, TopHint::Down, rows),
+            Key::End => self.move_cursor(1 << 30, TopHint::Down, rows),
+            Key::PageUp => self.move_cursor(-page, TopHint::Up, rows),
+            Key::PageDown => self.move_cursor(page, TopHint::Down, rows),
 
-            Key::Char('n') => self.sort_by(tree, SortCol::Name, false, rows),
+            Key::Char('n') => return self.sort_by(SortCol::Name, false),
             Key::Char('s') => {
                 let col = if self.show_asize {
                     SortCol::Asize
                 } else {
                     SortCol::Size
                 };
-                self.sort_by(tree, col, true, rows);
+                return self.sort_by(col, true);
             }
-            Key::Char('C') => self.sort_by(tree, SortCol::Items, true, rows),
+            Key::Char('C') => return self.sort_by(SortCol::Items, true),
             Key::Char('M') => {
                 if opts.extended {
-                    self.sort_by(tree, SortCol::Mtime, true, rows);
+                    return self.sort_by(SortCol::Mtime, true);
                 }
             }
             Key::Char('e') => {
-                let hide = !self.list.hiding();
-                self.list.set_hide(tree, hide, rows);
                 self.info.show = false;
+                return Action::Hide(!hide);
             }
             Key::Char('t') => {
-                let cur = self.list.sort();
-                self.list.set_sort(
-                    tree,
-                    Sort {
-                        dirs_first: !cur.dirs_first,
-                        ..cur
-                    },
-                    rows,
-                );
                 self.info.show = false;
+                return Action::Sort(Sort {
+                    dirs_first: !sort.dirs_first,
+                    ..sort
+                });
             }
             Key::Char('a') => {
                 self.show_asize = !self.show_asize;
-                let cur = self.list.sort();
-                if matches!(cur.col, SortCol::Size | SortCol::Asize) {
+                self.info.show = false;
+                if matches!(sort.col, SortCol::Size | SortCol::Asize) {
                     let col = if self.show_asize {
                         SortCol::Asize
                     } else {
                         SortCol::Size
                     };
-                    self.list.set_sort(tree, Sort { col, ..cur }, rows);
+                    return Action::Sort(Sort { col, ..sort });
                 }
-                self.info.show = false;
             }
 
             Key::Enter | Key::Right | Key::Char('l') => {
-                let dir = self.list.dir();
-                let target = match sel {
-                    Some(Row::Parent) => dir.and_then(|d| tree[d].parent()),
-                    Some(Row::Node(id)) if tree[id].is_dir() => Some(id),
-                    _ => None,
+                let target = match self.view.selected() {
+                    Some(Row::Parent) => parent,
+                    Some(row) => self.view.entry(row).filter(|e| e.is_dir()).map(|e| e.node),
+                    None => None,
                 };
-                if let Some(t) = target {
-                    self.list.open(tree, t);
-                    self.list.top(TopHint::Reset, rows);
-                }
                 self.info.show = false;
+                if let Some(t) = target {
+                    return self.open(t);
+                }
             }
             Key::Left | Key::Backspace | Key::Char('h') | Key::Char('<') => {
-                if let Some(parent) = self.list.dir().and_then(|d| tree[d].parent()) {
-                    self.list.open(tree, parent);
-                    self.list.top(TopHint::Reset, rows);
-                }
                 self.info.show = false;
+                if let Some(p) = parent {
+                    return self.open(p);
+                }
             }
 
             Key::Char('r') => {
@@ -335,9 +414,7 @@ impl Browser {
                     return Action::None;
                 }
                 self.info.show = false;
-                if let Some(dir) = self.list.dir() {
-                    return Action::Refresh(dir);
-                }
+                return Action::Refresh(dir);
             }
             Key::Char('q') => {
                 if self.info.show {
@@ -377,18 +454,18 @@ impl Browser {
                     self.show_message("File deletion not available for imported directories.");
                     return Action::None;
                 }
-                let Some(Row::Node(target)) = sel else {
+                let Some(target) = self.view.selected_entry().cloned() else {
                     return Action::None;
                 };
                 self.info.show = false;
-                let mut next = self.list.get(1);
-                if next == sel {
-                    next = self.list.get(-1);
+                let mut next = self.view.get(1);
+                if next == self.view.selected() {
+                    next = self.view.get(-1);
                 }
-                let next = match next {
-                    Some(Row::Node(id)) if id != target => Some(id),
-                    _ => None,
-                };
+                let next = next
+                    .and_then(|r| self.view.entry(r))
+                    .map(|e| e.node)
+                    .filter(|&n| n != target.node);
                 return Action::Delete { target, next };
             }
             Key::Char('b') => {
@@ -400,20 +477,18 @@ impl Browser {
                     self.show_message("Shell feature not available for imported directories.");
                     return Action::None;
                 }
-                if let Some(dir) = self.list.dir() {
-                    return Action::Shell(dir);
-                }
+                return Action::Shell;
             }
             _ => {}
         }
         Action::None
     }
 
-    /// Draws the browser on the whole screen.
-    pub fn draw(&mut self, s: &mut Screen, tree: &Tree, opts: &ViewOptions) {
+    /// Draws the browser into the screen's current area.
+    pub fn draw(&mut self, s: &mut Screen, opts: &ViewOptions) {
         let (rows, cols) = (s.rows(), s.cols());
         self.screen_rows = rows;
-        let sel = self.list.selected();
+        let sel = self.view.selected();
 
         s.set(Role::Hd);
         s.hline(0, 0, ' ', cols);
@@ -434,9 +509,8 @@ impl Browser {
 
         s.set(Role::Default);
         s.hline(1, 0, '-', cols);
-        if let Some(dir) = self.list.dir() {
-            let path = tree.path_of(dir);
-            let path = display_bytes(&path);
+        if let Some(l) = self.view.listing() {
+            let path = display_bytes(&l.path);
             let shown = crop(&path, (cols - 8).max(0) as usize);
             s.mvaddstr(1, 3, " ");
             s.set(Role::Dir);
@@ -447,18 +521,18 @@ impl Browser {
 
         s.set(Role::Hd);
         s.hline(rows - 1, 0, ' ', cols);
-        match self.list.dir().filter(|_| sel.is_some()) {
-            Some(dir) => {
-                let d = &tree[dir];
-                let mark = if tree.is_current(dir) { " " } else { "~" };
+        match self.view.listing().filter(|_| sel.is_some()) {
+            Some(l) => {
+                let d = &l.dir;
+                let mark = if d.current { " " } else { "~" };
                 s.mvaddstr(rows - 1, 0, mark);
                 s.addstr("Total disk usage: ");
-                print_size(s, opts, Role::Hd, d.size());
+                print_size(s, opts, Role::Hd, d.size);
                 s.addstr("  Apparent size: ");
-                print_size(s, opts, Role::Hd, d.asize());
+                print_size(s, opts, Role::Hd, d.asize);
                 s.addstr("  Items: ");
                 s.set(Role::NumHd);
-                s.addstr(&d.items().to_string());
+                s.addstr(&d.items.to_string());
             }
             None => s.mvaddstr(rows - 1, 0, " No items to display."),
         }
@@ -467,12 +541,16 @@ impl Browser {
             return;
         }
 
-        self.list.top(TopHint::Keep, rows);
+        self.view.top(TopHint::Keep, rows);
         let mut cursor_row = 0;
-        let on_screen = self.list.visible_rows((rows - 3).max(0) as usize).to_vec();
-        for (i, row) in on_screen.into_iter().enumerate() {
+        for (i, row) in self
+            .view
+            .visible_rows((rows - 3).max(0) as usize)
+            .into_iter()
+            .enumerate()
+        {
             let selected = Some(row) == sel;
-            self.draw_row(s, tree, opts, row, 2 + i as i32, selected);
+            self.draw_row(s, opts, row, 2 + i as i32, selected);
             if selected {
                 cursor_row = i as i32;
             }
@@ -483,7 +561,7 @@ impl Browser {
 
     /// Draws the message or the info window over the screen's current
     /// area (usually all of it, not just the browser's).
-    pub fn draw_popup(&self, s: &mut Screen, tree: &Tree, opts: &ViewOptions) {
+    pub fn draw_popup(&self, s: &mut Screen, opts: &ViewOptions) {
         if let Some(msg) = self.messages.front() {
             let lines = wrap_words(msg, 56, 6);
             let height = lines.len() as i32 + 5;
@@ -492,51 +570,37 @@ impl Browser {
                 s.waddstr(2 + i as i32, 2, line);
             }
             s.waddstr(height - 2, 33, "Press any key to continue");
-        } else if let (true, Some(Row::Node(id))) = (self.info.show, self.list.selected()) {
-            self.draw_info(s, tree, opts, id);
+        } else if let (true, Some(e)) = (self.info.show, self.view.selected_entry()) {
+            self.draw_info(s, opts, e);
         }
     }
 
-    fn draw_row(
-        &self,
-        s: &mut Screen,
-        tree: &Tree,
-        opts: &ViewOptions,
-        row: Row,
-        line: i32,
-        selected: bool,
-    ) {
+    fn draw_row(&self, s: &mut Screen, opts: &ViewOptions, row: Row, line: i32, selected: bool) {
         let cols = s.cols();
         let base = Role::Default.selected(selected);
         s.set(base);
         s.hline(line, 0, ' ', cols);
-        let dir = self.list.dir().expect("rows belong to an open directory");
-        let node = match row {
-            Row::Parent => None,
-            Row::Node(id) => Some(&tree[id]),
-        };
+        let l = self.view.listing().expect("rows belong to a listing");
+        let entry = self.view.entry(row);
 
         s.set(Role::Flag.selected(selected));
-        s.mvaddstr(line, 0, &node.map_or(' ', flag_char).to_string());
-        let stale = match row {
-            Row::Node(id) => !tree.is_current(id),
-            Row::Parent => false,
-        };
+        s.mvaddstr(line, 0, &entry.map_or(' ', flag_char).to_string());
+        let stale = entry.is_some_and(|e| !e.current);
         if stale {
             s.set(Role::Stale.selected(selected));
             s.addch('~');
         }
         let mut x = 2;
 
-        if let Some(n) = node {
+        let pick = |e: &Entry| if self.show_asize { e.asize } else { e.size };
+        if let Some(e) = entry {
             s.mv(line, x);
-            let size = if self.show_asize { n.asize() } else { n.size() };
             let role = if stale {
                 Role::Stale.selected(selected)
             } else {
                 base
             };
-            print_size(s, opts, role, size);
+            print_size(s, opts, role, pick(e));
         }
         x += 10;
 
@@ -548,14 +612,13 @@ impl Browser {
                 Graph::Percent => 9,
                 Graph::Both | Graph::None => bar + 10,
             };
-            if let Some(n) = node {
-                let pick = |n: &Node| if self.show_asize { n.asize() } else { n.size() };
+            if let Some(e) = entry {
                 s.set(base);
                 s.addch('[');
                 if matches!(self.graph, Graph::Percent | Graph::Both) {
-                    let total = (pick(&tree[dir]) as f32).max(1.0);
+                    let total = (pick(&l.dir) as f32).max(1.0);
                     s.set(Role::Num.selected(selected));
-                    s.addstr(&format!("{:5.1}", pick(n) as f32 / total * 100.0));
+                    s.addstr(&format!("{:5.1}", pick(e) as f32 / total * 100.0));
                     s.set(base);
                     s.addch('%');
                 }
@@ -563,12 +626,15 @@ impl Browser {
                     s.addch(' ');
                 }
                 if matches!(self.graph, Graph::Bar | Graph::Both) {
-                    let (max_s, max_a) = self.list.max_sizes();
-                    let max = if self.show_asize { max_a } else { max_s };
+                    let max = if self.show_asize {
+                        l.max_asize
+                    } else {
+                        l.max_size
+                    };
                     let filled = if max == 0 {
                         0
                     } else {
-                        (bar as f32 * pick(n) as f32 / max as f32) as i32
+                        (bar as f32 * pick(e) as f32 / max as f32) as i32
                     };
                     s.set(Role::Graph.selected(selected));
                     for i in 0..bar {
@@ -583,7 +649,7 @@ impl Browser {
         if self.show_items {
             s.mv(line, x);
             x += 7;
-            let items = node.map_or(0, Node::items);
+            let items = entry.map_or(0, |e| e.items);
             let num = Role::Num.selected(selected);
             if items == 0 {
             } else if items < 100_000 {
@@ -614,10 +680,7 @@ impl Browser {
             x += 27;
             // The latest modification below each item; `..` shows the open
             // directory's.
-            let latest = tree.latest_mtime(match row {
-                Row::Parent => dir,
-                Row::Node(id) => id,
-            });
+            let latest = entry.unwrap_or(&l.dir).latest_mtime;
             match latest.map(fmt_mtime) {
                 Some(Some(text)) => {
                     s.set(Role::Num.selected(selected));
@@ -635,18 +698,17 @@ impl Browser {
         }
 
         s.mv(line, x);
-        let is_dir = node.is_none_or(Node::is_dir);
+        let is_dir = entry.is_none_or(Entry::is_dir);
         s.set(if is_dir { Role::Dir } else { Role::Default }.selected(selected));
         s.addch(if is_dir { '/' } else { ' ' });
-        let name = node.map_or("..".into(), |n| display_bytes(n.name()));
+        let name = entry.map_or("..".into(), |e| display_bytes(&e.name));
         s.addstr(&crop(&name, (cols - x - 1).max(0) as usize));
     }
 
-    fn draw_info(&self, s: &mut Screen, tree: &Tree, opts: &ViewOptions, id: NodeId) {
-        let node = &tree[id];
-        let links = tree.other_links(id);
+    fn draw_info(&self, s: &mut Screen, opts: &ViewOptions, e: &Entry) {
+        let path = self.view.listing().map_or(&[][..], |l| &l.path);
         s.window(11, 60, "Item info");
-        if !links.is_empty() {
+        if e.other_links > 0 {
             s.tab(41, self.info.page == 0, 1, "Info");
             s.tab(50, self.info.page == 1, 2, "Links");
         }
@@ -655,7 +717,7 @@ impl Browser {
             s.bold(true);
             s.waddstr(2, 3, "Name:");
             s.waddstr(3, 3, "Path:");
-            match tree.ext(id) {
+            match e.ext {
                 None => s.waddstr(4, 3, "Type:"),
                 Some(_) => {
                     s.waddstr(4, 3, "Mode:");
@@ -669,29 +731,28 @@ impl Browser {
             s.waddstr(8, 3, "      Checked:");
             s.bold(false);
 
-            s.waddstr(2, 9, &crop(&display_bytes(node.name()), 49));
-            let parent = node.parent().expect("info is shown for listed items");
-            s.waddstr(3, 9, &crop(&display_bytes(&tree.path_of(parent)), 49));
-            match tree.ext(id) {
+            s.waddstr(2, 9, &crop(&display_bytes(&e.name), 49));
+            s.waddstr(3, 9, &crop(&display_bytes(path), 49));
+            match e.ext {
                 None => {
-                    let kind = if node.is_dir() {
+                    let kind = if e.is_dir() {
                         "Directory"
-                    } else if node.flags().contains(Flags::FILE) {
+                    } else if e.flags.contains(Flags::FILE) {
                         "File"
                     } else {
                         "Other"
                     };
                     s.waddstr(4, 9, kind);
                 }
-                Some(e) => {
-                    s.waddstr(4, 9, &fmt_mode(e.mode));
-                    s.waddstr(4, 26, &e.uid.to_string());
-                    s.waddstr(4, 38, &e.gid.to_string());
-                    let time = fmt_mtime(e.mtime).unwrap_or_else(|| "invalid mtime".to_owned());
+                Some(x) => {
+                    s.waddstr(4, 9, &fmt_mode(x.mode));
+                    s.waddstr(4, 26, &x.uid.to_string());
+                    s.waddstr(4, 38, &x.gid.to_string());
+                    let time = fmt_mtime(x.mtime).unwrap_or_else(|| "invalid mtime".to_owned());
                     s.waddstr(5, 18, &time);
                 }
             }
-            for (line, bytes) in [(6, node.size()), (7, node.asize())] {
+            for (line, bytes) in [(6, e.size), (7, e.asize)] {
                 s.wmv(line, 18);
                 print_size(s, opts, Role::Default, bytes);
                 s.set(Role::Default);
@@ -701,7 +762,7 @@ impl Browser {
                 s.set(Role::Default);
                 s.addstr(" B)");
             }
-            let checked = if tree.is_current(id) {
+            let checked = if e.current {
                 "yes".to_owned()
             } else {
                 match self.cached_since.and_then(fmt_mtime) {
@@ -711,16 +772,20 @@ impl Browser {
             };
             s.waddstr(8, 18, &checked);
         } else {
-            for (i, &other) in links.iter().enumerate().skip(self.info.start).take(6) {
-                let path = tree.path_of(other);
-                s.waddstr(
-                    2 + (i - self.info.start) as i32,
-                    3,
-                    &crop(&display_bytes(&path), 54),
-                );
-            }
-            if links.len() > self.info.start + 6 {
-                s.waddstr(8, 25, "-- more --");
+            match self.links_of(e.node) {
+                None => s.waddstr(2, 3, "..."),
+                Some(links) => {
+                    for (i, path) in links.iter().enumerate().skip(self.info.start).take(6) {
+                        s.waddstr(
+                            2 + (i - self.info.start) as i32,
+                            3,
+                            &crop(&display_bytes(path), 54),
+                        );
+                    }
+                    if links.len() > self.info.start + 6 {
+                        s.waddstr(8, 25, "-- more --");
+                    }
+                }
             }
         }
         s.waddstr(9, 31, "Press ");
@@ -743,7 +808,7 @@ mod tests {
     use crate::cli::ColorScheme;
     use crate::format::NumberFormat;
     use crate::format::str_width;
-    use crate::model::{Attach, Ext, NewNode};
+    use crate::model::{Attach, Ext, NewNode, NodeId, Tree};
     use crate::ui::screen::Theme;
     use std::time::Duration;
 
@@ -773,9 +838,68 @@ mod tests {
         }
     }
 
+    /// Answers the browser's requests the way the engine does, from a tree.
+    struct Engine {
+        tree: Tree,
+        dir: NodeId,
+        sort: Sort,
+        hide: bool,
+    }
+
+    impl Engine {
+        fn new(tree: Tree, dir: NodeId) -> Engine {
+            Engine {
+                tree,
+                dir,
+                sort: Sort::default(),
+                hide: false,
+            }
+        }
+
+        /// Sends the listing of the open directory.
+        fn list(&self, b: &mut Browser) {
+            b.show(Arc::new(Listing::build(
+                &self.tree, self.dir, self.sort, self.hide, 0,
+            )));
+        }
+
+        /// Presses a key and answers what it asks for.
+        fn press(&mut self, b: &mut Browser, key: Key, o: &ViewOptions) -> Action {
+            let action = b.key(key, 24, o);
+            match &action {
+                Action::Open(dir) => self.dir = self.tree.resolve(*dir).unwrap(),
+                Action::Sort(sort) => self.sort = *sort,
+                Action::Hide(hide) => self.hide = *hide,
+                Action::Links(node) => {
+                    let id = self.tree.resolve(*node).unwrap();
+                    let paths = self
+                        .tree
+                        .other_links(id)
+                        .into_iter()
+                        .map(|o| self.tree.path_of(o))
+                        .collect();
+                    b.set_links(*node, paths);
+                    return action;
+                }
+                _ => return action,
+            }
+            self.list(b);
+            action
+        }
+
+        fn child(&self, name: &str) -> NodeRef {
+            let id = self
+                .tree
+                .children(self.dir)
+                .find(|&c| self.tree[c].name() == name.as_bytes())
+                .unwrap();
+            self.tree.node_ref(id)
+        }
+    }
+
     /// /data containing: big (dir, 3 files), small file, link (symlink),
     /// excluded, error dir, hard links.
-    fn sample() -> (Tree, NodeId) {
+    fn sample() -> (Engine, Browser) {
         let mut t = Tree::new(false);
         let root = t.insert(Attach::Root, node("/data", Flags::DIR, 0));
         let big = t.insert(Attach::Child(root), node("big", Flags::DIR, 4096));
@@ -794,23 +918,24 @@ mod tests {
         t.insert(Attach::Child(root), h.clone());
         h.name = b"hl2".as_slice().into();
         t.insert(Attach::Child(big), h);
-        (t, root)
+        let e = Engine::new(t, root);
+        let mut b = Browser::default();
+        e.list(&mut b);
+        (e, b)
     }
 
-    fn render(b: &mut Browser, t: &Tree, o: &ViewOptions, rows: usize, cols: usize) -> Screen {
+    fn render(b: &mut Browser, o: &ViewOptions, rows: usize, cols: usize) -> Screen {
         let mut s = Screen::new(rows, cols, Theme::new(ColorScheme::Off));
-        b.draw(&mut s, t, o);
-        b.draw_popup(&mut s, t, o);
+        b.draw(&mut s, o);
+        b.draw_popup(&mut s, o);
         s
     }
 
     #[test]
     fn layout_of_the_listing() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (_, mut b) = sample();
         let o = opts();
-        let s = render(&mut b, &t, &o, 24, 80);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(
             trimmed(&s, 0),
             format!("{PROGRAM} {VERSION} ~ Use the arrow keys to navigate, press ? for help")
@@ -835,114 +960,117 @@ mod tests {
 
     #[test]
     fn graph_modes_cycle() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        b.key(&mut t, Key::Char('g'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('g'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 2), "    3.0 MiB [ 99.7%] /big");
-        b.key(&mut t, Key::Char('g'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('g'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 2), "    3.0 MiB [ 99.7% ###########] /big");
-        b.key(&mut t, Key::Char('g'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('g'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 2), "    3.0 MiB /big");
     }
 
     #[test]
     fn apparent_size_and_item_counts() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        b.key(&mut t, Key::Char('a'), 24, &o);
-        b.key(&mut t, Key::Char('c'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('a'), &o);
+        e.press(&mut b, Key::Char('c'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 2), "    1.5 MiB [###########]      4 /big");
         assert_eq!(trimmed(&s, 3), "H   4.0 KiB [           ]         hl");
     }
 
     #[test]
     fn navigation_into_directories_and_back() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        assert_eq!(b.key(&mut t, Key::Enter, 24, &o), Action::None);
-        let s = render(&mut b, &t, &o, 24, 80);
+        let big = e.child("big");
+        assert_eq!(e.press(&mut b, Key::Enter, &o), Action::Open(big));
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 1), format!("--- /data/big {}", "-".repeat(66)));
         assert_eq!(trimmed(&s, 2), format!("{}/..", " ".repeat(26)));
         // `..` and Enter goes back up, with the cursor on `big` again.
-        b.key(&mut t, Key::Enter, 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Enter, &o);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 1), format!("--- /data {}", "-".repeat(70)));
         assert!(s.cell(2, 20).style.reverse);
         // Left at the root does nothing.
-        b.key(&mut t, Key::Left, 24, &o);
-        assert_eq!(b.list.dir(), Some(root));
+        assert_eq!(e.press(&mut b, Key::Left, &o), Action::None);
         // Entering a file does nothing.
-        b.key(&mut t, Key::Down, 24, &o);
-        b.key(&mut t, Key::Right, 24, &o);
-        assert_eq!(b.list.dir(), Some(root));
+        e.press(&mut b, Key::Down, &o);
+        assert_eq!(e.press(&mut b, Key::Right, &o), Action::None);
+    }
+
+    #[test]
+    fn the_cursor_is_remembered_per_directory() {
+        let (mut e, mut b) = sample();
+        let o = opts();
+        e.press(&mut b, Key::Enter, &o);
+        e.press(&mut b, Key::Down, &o);
+        e.press(&mut b, Key::Down, &o);
+        let in_big = b.view.selected_entry().unwrap().node;
+        e.press(&mut b, Key::Left, &o);
+        e.press(&mut b, Key::Down, &o);
+        assert_ne!(b.view.selected_entry().unwrap().node, e.child("big"));
+        e.press(&mut b, Key::Up, &o);
+        e.press(&mut b, Key::Enter, &o);
+        assert_eq!(b.view.selected_entry().unwrap().node, in_big);
     }
 
     #[test]
     fn sort_keys_toggle_direction() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        b.key(&mut t, Key::Char('n'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('n'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(trimmed(&s, 2).ends_with("/big"));
         assert!(trimmed(&s, 7).ends_with(" small"));
-        b.key(&mut t, Key::Char('n'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('n'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(trimmed(&s, 2).ends_with(" small"));
-        b.key(&mut t, Key::Char('s'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('s'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(trimmed(&s, 2).ends_with("/big"));
     }
 
     #[test]
     fn hidden_toggle_hides_excluded() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        b.key(&mut t, Key::Char('e'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        assert_eq!(e.press(&mut b, Key::Char('e'), &o), Action::Hide(true));
+        let s = render(&mut b, &o, 24, 80);
         assert!((2..24).all(|r| !s.row_text(r).contains("skipped")));
     }
 
     #[test]
     fn read_only_and_import_messages() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let mut o = opts();
         o.read_only = ReadOnly::NoDelete;
-        assert_eq!(b.key(&mut t, Key::Char('d'), 24, &o), Action::None);
-        let s = render(&mut b, &t, &o, 24, 80);
+        assert_eq!(e.press(&mut b, Key::Char('d'), &o), Action::None);
+        let s = render(&mut b, &o, 24, 80);
         assert!(trimmed(&s, 0).ends_with("[read-only]"));
         assert!(
             s.row_text(11)
                 .contains("File deletion disabled in read-only mode.")
         );
         // Any key dismisses the message without acting.
-        assert_eq!(b.key(&mut t, Key::Char('q'), 24, &o), Action::None);
-        let s = render(&mut b, &t, &o, 24, 80);
+        assert_eq!(e.press(&mut b, Key::Char('q'), &o), Action::None);
+        let s = render(&mut b, &o, 24, 80);
         assert!(!s.row_text(11).contains("disabled"));
         // Shell is still available with a single -r.
-        assert_eq!(b.key(&mut t, Key::Char('b'), 24, &o), Action::Shell(root));
+        assert_eq!(e.press(&mut b, Key::Char('b'), &o), Action::Shell);
         o.read_only = ReadOnly::NoShell;
-        assert_eq!(b.key(&mut t, Key::Char('b'), 24, &o), Action::None);
-        b.key(&mut t, Key::Char('x'), 24, &o);
+        assert_eq!(e.press(&mut b, Key::Char('b'), &o), Action::None);
+        e.press(&mut b, Key::Char('x'), &o);
         o.imported = true;
         o.read_only = ReadOnly::Off;
-        assert_eq!(b.key(&mut t, Key::Char('r'), 24, &o), Action::None);
-        let s = render(&mut b, &t, &o, 24, 80);
+        assert_eq!(e.press(&mut b, Key::Char('r'), &o), Action::None);
+        let s = render(&mut b, &o, 24, 80);
         assert!(trimmed(&s, 0).ends_with("[imported]"));
         assert!(
             s.row_text(11)
@@ -952,28 +1080,27 @@ mod tests {
 
     #[test]
     fn delete_picks_the_next_item() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        let by_name = |t: &Tree, name: &str| {
-            t.children(root)
-                .find(|&c| t[c].name() == name.as_bytes())
-                .unwrap()
-        };
         // Listed by size: big, hl, small, empty, skipped, link.
-        match b.key(&mut t, Key::Char('d'), 24, &o) {
+        match e.press(&mut b, Key::Char('d'), &o) {
             Action::Delete { target, next } => {
-                assert_eq!(target, by_name(&t, "big"));
-                assert_eq!(next, Some(by_name(&t, "hl")));
+                assert_eq!(target.node, e.child("big"));
+                assert_eq!(next, Some(e.child("hl")));
             }
             other => panic!("{other:?}"),
         }
-        b.key(&mut t, Key::End, 24, &o);
-        match b.key(&mut t, Key::Char('d'), 24, &o) {
+        e.press(&mut b, Key::End, &o);
+        match e.press(&mut b, Key::Char('d'), &o) {
             Action::Delete { target, next } => {
-                assert_eq!(target, by_name(&t, "link"));
-                assert_eq!(next, Some(by_name(&t, "skipped")));
+                assert_eq!(target.node, e.child("link"));
+                assert_eq!(next, Some(e.child("skipped")));
+                // Once the engine no longer lists it, the next is selected.
+                b.select_after_delete(target.node, next);
+                let id = e.tree.resolve(target.node).unwrap();
+                e.tree.remove_subtree(id);
+                e.list(&mut b);
+                assert_eq!(b.view.selected_entry().unwrap().node, e.child("skipped"));
             }
             other => panic!("{other:?}"),
         }
@@ -981,28 +1108,27 @@ mod tests {
 
     #[test]
     fn quit_with_and_without_confirmation() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let mut o = opts();
-        assert_eq!(b.key(&mut t, Key::Char('q'), 24, &o), Action::Quit);
+        assert_eq!(e.press(&mut b, Key::Char('q'), &o), Action::Quit);
         o.confirm_quit = true;
-        assert_eq!(b.key(&mut t, Key::Char('q'), 24, &o), Action::ConfirmQuit);
+        assert_eq!(e.press(&mut b, Key::Char('q'), &o), Action::ConfirmQuit);
         // With the info window open, q only closes it.
-        b.key(&mut t, Key::Char('i'), 24, &o);
-        assert_eq!(b.key(&mut t, Key::Char('q'), 24, &o), Action::None);
-        assert_eq!(b.key(&mut t, Key::Char('q'), 24, &o), Action::ConfirmQuit);
+        e.press(&mut b, Key::Char('i'), &o);
+        assert_eq!(e.press(&mut b, Key::Char('q'), &o), Action::None);
+        assert_eq!(e.press(&mut b, Key::Char('q'), &o), Action::ConfirmQuit);
+        // Before anything is listed, q still quits.
+        let mut empty = Browser::default();
+        assert_eq!(empty.key(Key::Char('q'), 24, &o), Action::ConfirmQuit);
     }
 
     #[test]
     fn info_window_with_links_page() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        b.key(&mut t, Key::Down, 24, &o);
-        b.key(&mut t, Key::Char('i'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Down, &o);
+        e.press(&mut b, Key::Char('i'), &o);
+        let s = render(&mut b, &o, 24, 80);
         let text: Vec<String> = (0..24).map(|r| s.row_text(r)).collect();
         assert!(
             text[7].contains("Item info")
@@ -1016,18 +1142,20 @@ mod tests {
         assert!(text[14].contains("Apparent size:   4.0 KiB (4.096 B)"));
         assert!(text[16].contains("Press i to hide this window"));
 
-        // Right switches to the links page instead of opening anything, and
-        // Up scrolls the link list instead of moving the cursor.
-        b.key(&mut t, Key::Right, 24, &o);
-        b.key(&mut t, Key::Up, 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        // Right switches to the links page instead of opening anything (and
+        // asks for the paths), and Up scrolls the link list instead of
+        // moving the cursor.
+        let hl = e.child("hl");
+        assert_eq!(e.press(&mut b, Key::Right, &o), Action::Links(hl));
+        e.press(&mut b, Key::Up, &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(s.row_text(9).contains("/data/big/hl2"));
-        assert_eq!(b.list.dir(), Some(root));
+        assert_eq!(b.view.selected_entry().unwrap().node, hl);
         // Back on the first page, Up moves the cursor; an item without other
         // links has no tabs.
-        b.key(&mut t, Key::Char('1'), 24, &o);
-        b.key(&mut t, Key::Up, 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('1'), &o);
+        e.press(&mut b, Key::Up, &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(s.row_text(9).contains("Name: big"));
         assert!(!s.row_text(7).contains("Links"));
     }
@@ -1051,25 +1179,26 @@ mod tests {
             mode: 0o100644,
         });
         t.insert(Attach::Child(root), f);
+        let mut e = Engine::new(t, root);
         let mut b = Browser::default();
-        b.open(&mut t, root);
+        e.list(&mut b);
         let mut o = opts();
         // m does nothing without -e.
-        b.key(&mut t, Key::Char('m'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('m'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(!s.row_text(2).contains("1970"));
         o.extended = true;
         // SAFETY: tests touching TZ do not run concurrently with readers.
         unsafe { std::env::set_var("TZ", "UTC") };
         crate::format::init_timezone();
-        b.key(&mut t, Key::Char('m'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('m'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(
             trimmed(&s, 2),
             "   10.0   B [###########]  1970-01-02 00:00:00 +0000  f"
         );
-        b.key(&mut t, Key::Char('i'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('i'), &o);
+        let s = render(&mut b, &o, 24, 80);
         let text: Vec<String> = (0..24).map(|r| s.row_text(r)).collect();
         assert!(
             text[11].contains("Mode: -rw-r--r--  UID: 1000   GID: 100"),
@@ -1085,9 +1214,10 @@ mod tests {
         let root = t.insert(Attach::Root, node("/x", Flags::DIR, 0));
         let long = "a".repeat(100) + "END";
         t.insert(Attach::Child(root), node(&long, Flags::FILE, 1));
+        let e = Engine::new(t, root);
         let mut b = Browser::default();
-        b.open(&mut t, root);
-        let s = render(&mut b, &t, &opts(), 20, 60);
+        e.list(&mut b);
+        let s = render(&mut b, &opts(), 20, 60);
         let row = s.row_text(2);
         assert_eq!(str_width(&row), 60);
         assert!(row.trim_end().ends_with("aaEND"));
@@ -1108,11 +1238,12 @@ mod tests {
         t.insert(Attach::Child(big), node("f", Flags::FILE, 1 << 20));
         t.insert(Attach::Child(root), node("empty", Flags::DIR, 2048));
         t.insert(Attach::Child(root), node("small", Flags::FILE, 1024));
+        let mut e = Engine::new(t, root);
         let mut b = Browser::default();
         b.set_cached_since(86400);
-        b.open(&mut t, root);
+        e.list(&mut b);
         let o = opts();
-        let s = render(&mut b, &t, &o, 24, 80);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 2), " ~  1.0 MiB [###########] /big");
         // A directory read on its own is current; the files of an
         // unchecked directory are not.
@@ -1122,55 +1253,54 @@ mod tests {
         assert!(trimmed(&s, 23).starts_with("~Total disk usage:"));
 
         // The top level is read: its files are current, `big` is not.
-        t.set_verified(root, true);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.tree.set_verified(root, true);
+        e.list(&mut b);
+        let s = render(&mut b, &o, 24, 80);
         assert_eq!(trimmed(&s, 2), " ~  1.0 MiB [###########] /big");
         assert_eq!(trimmed(&s, 3), "e   2.0 KiB [           ] /empty");
         assert_eq!(trimmed(&s, 4), "    1.0 KiB [           ]  small");
-        b.key(&mut t, Key::Char('i'), 24, &o);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.press(&mut b, Key::Char('i'), &o);
+        let s = render(&mut b, &o, 24, 80);
         assert!(
             s.row_text(15).contains("Checked: no, cached 1970-01-02"),
             "{}",
             s.row_text(15)
         );
 
-        t.set_verified(big, true);
-        let s = render(&mut b, &t, &o, 24, 80);
+        e.tree.set_verified(big, true);
+        e.list(&mut b);
+        let s = render(&mut b, &o, 24, 80);
         assert!(s.row_text(15).contains("Checked: yes"));
         assert!(trimmed(&s, 23).starts_with(" Total disk usage:"));
     }
 
     #[test]
     fn messages_wrap_and_queue() {
-        let (mut t, root) = sample();
-        let mut b = Browser::default();
-        b.open(&mut t, root);
+        let (mut e, mut b) = sample();
         let o = opts();
-        let before = b.list.selected();
+        let before = b.view.selected();
         b.show_message("first ".repeat(15).trim_end().to_owned());
         b.show_message("second");
-        let s = render(&mut b, &t, &o, 24, 80);
+        let s = render(&mut b, &o, 24, 80);
         let text: Vec<String> = (0..24).map(|r| s.row_text(r)).collect();
         assert!(text.iter().any(|r| r.contains("Message")));
         // 15 words of 6 columns do not fit in one line of 56.
         assert_eq!(text.iter().filter(|r| r.contains("first first")).count(), 2);
-        assert_eq!(b.key(&mut t, Key::Down, 24, &o), Action::None);
-        let s = render(&mut b, &t, &o, 24, 80);
+        assert_eq!(e.press(&mut b, Key::Down, &o), Action::None);
+        let s = render(&mut b, &o, 24, 80);
         assert!((0..24).any(|r| s.row_text(r).contains("second")));
         // The cursor did not move while messages were shown.
-        b.key(&mut t, Key::Char('x'), 24, &o);
+        e.press(&mut b, Key::Char('x'), &o);
         assert!(!b.has_message());
-        assert_eq!(b.list.selected(), before);
+        assert_eq!(b.view.selected(), before);
         assert_eq!(wrap_words("a bb ccc", 4, 5), ["a bb", "ccc"]);
         assert_eq!(wrap_words("one two three four", 9, 1), ["one t ..."]);
     }
 
     #[test]
     fn nothing_to_display() {
-        let t = Tree::new(false);
         let mut b = Browser::default();
-        let s = render(&mut b, &t, &opts(), 20, 60);
+        let s = render(&mut b, &opts(), 20, 60);
         assert_eq!(trimmed(&s, 19), " No items to display.");
         assert_eq!(trimmed(&s, 1), "-".repeat(60));
     }

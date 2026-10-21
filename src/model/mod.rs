@@ -2,7 +2,7 @@
 
 mod tree;
 
-pub use tree::{Attach, Children, NewNode, Node, NodeId, NodeRef, Tree};
+pub use tree::{Attach, Children, DirWalk, NewNode, Node, NodeId, NodeRef, Tree};
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
@@ -26,8 +26,6 @@ impl Flags {
     pub const SERR: Flags = Flags(0x020);
     /// Hard link candidate: a non-directory with more than one link.
     pub const HLNKC: Flags = Flags(0x040);
-    /// The remembered cursor position inside the parent's listing.
-    pub const SELECTED: Flags = Flags(0x080);
     /// Excluded because it is a Linux pseudo filesystem.
     pub const KERNFS: Flags = Flags(0x100);
     /// Excluded because it is a macOS firmlink.
@@ -39,8 +37,8 @@ impl Flags {
     /// Flags that mean the item was not descended into or counted.
     pub const EXCLUDED_ANY: Flags = Flags(0x008 | 0x010 | 0x100 | 0x200);
 
-    /// Flags that describe an item as scanned; the others (SERR, SELECTED,
-    /// VERIFIED) are maintained by the tree and the interface.
+    /// Flags that describe an item as scanned; the others (SERR, VERIFIED)
+    /// are maintained by the tree.
     pub const ITEM: Flags = Flags(0x001 | 0x002 | 0x004 | 0x008 | 0x010 | 0x040 | 0x100 | 0x200);
 
     /// Flags from their bit representation.
@@ -106,7 +104,7 @@ impl BitAnd for Flags {
 
 impl std::fmt::Debug for Flags {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const NAMES: [(Flags, &str); 11] = [
+        const NAMES: [(Flags, &str); 10] = [
             (Flags::DIR, "DIR"),
             (Flags::FILE, "FILE"),
             (Flags::ERR, "ERR"),
@@ -114,7 +112,6 @@ impl std::fmt::Debug for Flags {
             (Flags::EXL, "EXL"),
             (Flags::SERR, "SERR"),
             (Flags::HLNKC, "HLNKC"),
-            (Flags::SELECTED, "SELECTED"),
             (Flags::KERNFS, "KERNFS"),
             (Flags::FRMLNK, "FRMLNK"),
             (Flags::VERIFIED, "VERIFIED"),

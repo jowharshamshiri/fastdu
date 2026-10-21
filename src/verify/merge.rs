@@ -165,10 +165,8 @@ pub fn merge(
                 } else {
                     merged.changed = true;
                     merged.structure = true;
-                    let selected = tree[id].flags().contains(Flags::SELECTED);
                     tree.remove_subtree(id);
-                    let new = tree.insert(Attach::Child(dir), new_node(item, false));
-                    tree.set_selected(new, selected);
+                    tree.insert(Attach::Child(dir), new_node(item, false));
                 }
             }
             None => {

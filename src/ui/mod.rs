@@ -4,6 +4,7 @@ pub mod browser;
 pub mod dialogs;
 pub mod dirlist;
 pub mod help;
+pub mod listing;
 pub mod panel;
 pub mod screen;
 pub mod term;

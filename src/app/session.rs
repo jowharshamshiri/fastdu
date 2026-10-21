@@ -7,7 +7,7 @@ use super::AppError;
 use crate::ui::ViewOptions;
 use crate::ui::dialogs;
 use crate::ui::screen::{Screen, Theme};
-use crate::ui::term::{Event, Key, Terminal};
+use crate::ui::term::{Event, Key, Terminal, Waker};
 
 /// How often pending input is checked while a job runs.
 pub(super) const INPUT_INTERVAL: Duration = Duration::from_millis(20);
@@ -47,6 +47,8 @@ pub(super) struct Session {
     ignore_small: bool,
     last_draw: Option<Instant>,
     last_input: Option<Instant>,
+    /// Ends waits for input early (see [`Session::waker`]).
+    waker: Option<Waker>,
 }
 
 impl Session {
@@ -59,7 +61,17 @@ impl Session {
             ignore_small: false,
             last_draw: None,
             last_input: None,
+            waker: None,
         }
+    }
+
+    /// What ends waits for input ([`Session::event`]) early, so another
+    /// thread can have what it sends shown at once.
+    pub fn waker(&mut self) -> io::Result<Waker> {
+        if self.waker.is_none() {
+            self.waker = Some(Waker::new()?);
+        }
+        Ok(self.waker.clone().expect("just made"))
     }
 
     /// Opens the terminal unless it is open already.
@@ -93,7 +105,8 @@ impl Session {
     /// The next input event, waiting at most `timeout` (forever with
     /// `None`). After a resize the minimum size is checked first.
     pub fn event(&mut self, timeout: Option<Duration>) -> UiResult<Option<Event>> {
-        let ev = self.term().next_event(timeout)?;
+        let waker = self.waker.clone();
+        let ev = self.term().next_event(timeout, waker.as_ref())?;
         if ev == Some(Event::Redraw) {
             self.check_size()?;
         }
@@ -119,7 +132,7 @@ impl Session {
                 break;
             }
             self.frame(&mut |s, _| dialogs::draw_too_small(s))?;
-            match self.term().next_event(None)? {
+            match self.term().next_event(None, None)? {
                 Some(Event::Key(Key::Char('q'))) => return Err(UiError::Quit),
                 Some(Event::Key(Key::Char('i'))) => self.ignore_small = true,
                 _ => {}
@@ -146,13 +159,6 @@ impl Session {
     /// Whether progress should be drawn now (at most every update delay).
     pub fn draw_due(&mut self) -> bool {
         Session::due(&mut self.last_draw, self.opts.update_delay)
-    }
-
-    /// How long until a draw is due.
-    pub fn until_draw(&self) -> Duration {
-        self.last_draw.map_or(Duration::ZERO, |t| {
-            self.opts.update_delay.saturating_sub(t.elapsed())
-        })
     }
 
     /// Whether pending input should be handled now.

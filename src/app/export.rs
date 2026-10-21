@@ -7,7 +7,6 @@ use super::session::{INPUT_INTERVAL, Session};
 use super::{AppError, job_error};
 use crate::cli::ScanUi;
 use crate::job::{Destination, Report, ScanJob, ScanMsg, Source};
-use crate::model::Tree;
 use crate::scan::Outcome;
 use crate::ui::browser::Browser;
 use crate::ui::dialogs::{self, ExportView};
@@ -26,7 +25,7 @@ pub(super) fn run(
     }
     let loading = source.is_import();
     let job = ScanJob::spawn(source, destination).map_err(|e| job_error(&e))?;
-    let mut background = (Tree::new(false), Browser::default());
+    let mut background = Browser::default();
     match drive(session, ui, job, loading, &mut background)? {
         Outcome::Complete | Outcome::Aborted => Ok(()),
         Outcome::Failed { path, message } => {
@@ -37,13 +36,8 @@ pub(super) fn run(
 }
 
 /// An empty browser behind the progress window.
-fn draw_background(
-    s: &mut Screen,
-    background: &mut (Tree, Browser),
-    opts: &crate::ui::ViewOptions,
-) {
-    let (tree, browser) = background;
-    browser.draw(s, tree, opts);
+fn draw_background(s: &mut Screen, background: &mut Browser, opts: &crate::ui::ViewOptions) {
+    background.draw(s, opts);
 }
 
 fn update(view: &mut ExportView, report: Report) {
@@ -54,7 +48,7 @@ fn update(view: &mut ExportView, report: Report) {
 
 fn redraw(
     session: &mut Session,
-    background: &mut (Tree, Browser),
+    background: &mut Browser,
     view: &mut ExportView,
 ) -> Result<(), AppError> {
     session.frame(&mut |s, o| {
@@ -72,7 +66,7 @@ fn drive(
     ui: ScanUi,
     mut job: ScanJob,
     loading: bool,
-    background: &mut (Tree, Browser),
+    background: &mut Browser,
 ) -> Result<Outcome, AppError> {
     let mut view = ExportView::new(loading);
     // Nothing is shown on the status line before the first report.
@@ -125,7 +119,7 @@ fn drive(
 fn report_failure(
     session: &mut Session,
     ui: ScanUi,
-    background: &mut (Tree, Browser),
+    background: &mut Browser,
     path: &[u8],
     message: &str,
 ) -> Result<(), AppError> {

@@ -106,6 +106,23 @@ fn hidden_items_can_be_hidden() {
 }
 
 #[test]
+fn keys_typed_after_opening_a_directory_apply_inside_it() {
+    let d = sample();
+    let mut t = start(&[], d.path());
+    // In one go: into `big`, sort by name, down from `..` to the first
+    // file, then the info window. The listing of `big` comes from the
+    // engine after the keys are read; the keys after Enter still apply to
+    // it, not to the directory left.
+    t.send(&format!("{ENTER}nji"));
+    t.wait_for("Item info");
+    t.wait_for("Name: f1");
+    assert!(t.row(1).contains("/big "), "{}", t.row(1));
+    t.send("q");
+    t.send("q");
+    t.wait_exit();
+}
+
+#[test]
 fn delete_after_confirmation() {
     let d = sample();
     let mut t = start(&[], d.path());

@@ -52,9 +52,10 @@ pub enum Change {
 
 /// A way of watching; what does not apply to it does nothing.
 trait Backend {
-    /// Takes the built tree into account.
-    fn attach(&mut self, _tree: &Tree) -> io::Result<()> {
-        Ok(())
+    /// Takes the built tree into account, for about `budget`; returns
+    /// whether it is done.
+    fn attach(&mut self, _tree: &Tree, _budget: Duration) -> io::Result<bool> {
+        Ok(true)
     }
     /// The directory on screen is `dir`; returns the directories watched
     /// from now on that were not before.
@@ -176,9 +177,11 @@ impl Watcher {
     }
 
     /// Takes the built tree into account (file systems found below the
-    /// top-level directory).
-    pub fn attach(&mut self, tree: &Tree) -> io::Result<()> {
-        self.backend.attach(tree)
+    /// top-level directory), for about `budget`; returns whether it is
+    /// done. Until then, directories are not to be read: changes in them
+    /// may not be reported.
+    pub fn attach(&mut self, tree: &Tree, budget: Duration) -> io::Result<bool> {
+        self.backend.attach(tree, budget)
     }
 
     /// The directory on screen is `dir`; watchers that cannot watch

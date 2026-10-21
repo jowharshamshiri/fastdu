@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::model::{Flags, NewNode, NodeId, NodeRef, Tree};
 use crate::scan::{Cancel, DirRead, DirReader, ScanOptions};
 use pool::{Pool, Request, Response};
-use probe::{Probe, ProbeMsg};
+use probe::{Entries, Probe, ProbeMsg};
 
 /// What the user is looking at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,8 +47,12 @@ const REFRESH_PAUSE: Duration = Duration::from_secs(60);
 const REFRESH_STEP: Duration = Duration::from_millis(5);
 
 /// How long one call to [`Verifier::collect`] may spend merging results,
-/// so the interface keeps responding.
+/// so the engine soon looks at its commands again.
 const COLLECT_BUDGET: Duration = Duration::from_millis(10);
+
+/// How long one call to [`Verifier::pump`] may spend collecting the
+/// directories for the stamp probe.
+const PROBE_COLLECT_STEP: Duration = Duration::from_millis(5);
 
 fn needs_reading(tree: &Tree, id: NodeId) -> bool {
     let f = tree[id].flags();
@@ -149,6 +153,8 @@ struct Refresh {
 pub struct Verifier {
     pool: Pool,
     probe: Option<Probe>,
+    /// The directories for the probe, while they are being collected.
+    probe_entries: Option<Entries>,
     /// Results received but not applied yet.
     ready: VecDeque<Response>,
     in_flight: HashSet<NodeRef>,
@@ -186,15 +192,16 @@ impl Verifier {
         let cancel = Cancel::new();
         let reader = DirReader::new(opts.clone(), tree[root].dev(), cancel.clone());
         let pool = Pool::spawn(threads, reader, cancel)?;
-        let probe = if probe {
-            Some(Probe::spawn(probe::entries(tree, root))?)
+        let (probe, probe_entries) = if probe {
+            (Some(Probe::spawn()?), Some(Entries::new(tree, root)))
         } else {
-            None
+            (None, None)
         };
         let now = Instant::now();
         Ok(Verifier {
             pool,
             probe,
+            probe_entries,
             ready: VecDeque::new(),
             in_flight: HashSet::new(),
             void: HashSet::new(),
@@ -333,6 +340,15 @@ impl Verifier {
     /// Hands out more work, following the focus (asked for only when
     /// needed).
     pub fn pump(&mut self, tree: &Tree, focus: impl FnOnce() -> Focus) {
+        if let Some(entries) = &mut self.probe_entries
+            && entries.step(tree, PROBE_COLLECT_STEP)
+        {
+            let entries = self.probe_entries.take().expect("collecting");
+            self.probe
+                .as_mut()
+                .expect("entries are collected for the probe")
+                .check(entries.into_list());
+        }
         while let Some(msg) = self.probe.as_ref().and_then(Probe::try_recv) {
             match msg {
                 ProbeMsg::Changed(nodes) => {

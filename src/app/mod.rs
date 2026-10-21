@@ -6,7 +6,7 @@
 //! [`crate::delete`]).
 
 mod browse;
-mod delete;
+mod engine;
 mod export;
 mod save;
 mod session;
@@ -25,7 +25,7 @@ use crate::sys;
 use crate::ui::ViewOptions;
 use crate::ui::screen::Theme;
 
-use browse::{Setup, Start};
+use engine::{Setup, Start};
 
 use session::Session;
 
@@ -122,9 +122,9 @@ pub fn run(cfg: Config) -> Result<(), AppError> {
                 start,
                 scan: cfg.scan,
                 extended: cfg.extended,
-                panel: cfg.panel,
+                update_delay: cfg.update_delay,
             };
-            browse::start(session, setup)
+            browse::start(session, setup, cfg.panel)
         }
     }
 }

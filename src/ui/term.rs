@@ -2,7 +2,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -96,8 +97,105 @@ impl Output {
     }
 }
 
+/// Lets another thread end a wait for input ([`Terminal::next_event`])
+/// early, so what it sends is shown at once.
+#[derive(Clone)]
+pub struct Waker(Arc<WakePipe>);
+
+struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+    /// Woken since the waiting side last looked.
+    pending: AtomicBool,
+}
+
+impl Waker {
+    pub fn new() -> io::Result<Waker> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe(2) just created these descriptors, owned from here.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&read, &write] {
+            let fd = fd.as_raw_fd();
+            // SAFETY: setting flags on descriptors owned above.
+            let ok = unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                    && libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) == 0
+            };
+            if !ok {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Waker(Arc::new(WakePipe {
+            read,
+            write,
+            pending: AtomicBool::new(false),
+        })))
+    }
+
+    /// Ends the current or next wait for input.
+    pub fn wake(&self) {
+        if !self.0.pending.swap(true, Ordering::AcqRel) {
+            // A full pipe already wakes the waiting side; nothing else can
+            // fail on a pipe whose reading end is still open.
+            // SAFETY: writing one byte from a local buffer.
+            unsafe { libc::write(self.0.write.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        }
+    }
+
+    /// Whether [`Waker::wake`] was called since the last look.
+    fn take(&self) -> bool {
+        self.0.pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Empties the pipe.
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        // SAFETY: reading into a local buffer from a non-blocking pipe.
+        while unsafe { libc::read(self.0.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0
+        {
+        }
+    }
+}
+
+/// Waits until `input` or the waker's pipe is readable, at most `timeout`.
+fn wait_readable(input: RawFd, waker: &Waker, timeout: Duration) -> io::Result<()> {
+    let mut fds = [
+        libc::pollfd {
+            fd: input,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: waker.0.read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: polling two descriptors described by a local array.
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } < 0 {
+        let e = io::Error::last_os_error();
+        // A signal (a resize, or one to quit) ends the wait; the caller
+        // looks at it.
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    if fds[1].revents != 0 {
+        waker.drain();
+    }
+    Ok(())
+}
+
 pub struct Terminal {
     out: io::BufWriter<Output>,
+    /// Where the terminal library reads input from: standard input when
+    /// it is the terminal, else the terminal opened for output.
+    input: RawFd,
     /// The frame currently on the terminal, if known.
     shown: Option<(usize, usize, Vec<super::screen::Cell>)>,
     active: bool,
@@ -126,7 +224,13 @@ impl Terminal {
             }
             Output::Stdout(io::stdout())
         };
+        let input = if io::stdin().is_terminal() {
+            libc::STDIN_FILENO
+        } else {
+            out.raw_fd()
+        };
         let mut t = Terminal {
+            input,
             out: io::BufWriter::with_capacity(64 * 1024, out),
             shown: None,
             active: false,
@@ -275,7 +379,12 @@ impl Terminal {
     }
 
     /// Waits for the next event, at most `timeout` (forever with `None`).
-    pub fn next_event(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
+    /// With `waker`, a wake-up ends the wait as if it timed out.
+    pub fn next_event(
+        &mut self,
+        timeout: Option<Duration>,
+        waker: Option<&Waker>,
+    ) -> io::Result<Option<Event>> {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             self.check_signals();
@@ -284,7 +393,24 @@ impl Terminal {
             if let Some(d) = deadline {
                 slice = slice.min(d.saturating_duration_since(Instant::now()));
             }
-            if event::poll(slice)? {
+            let ready = match waker {
+                None => event::poll(slice)?,
+                Some(w) => {
+                    if w.take() {
+                        return Ok(None);
+                    }
+                    // Input the terminal library has read already does not
+                    // make the descriptor readable.
+                    event::poll(Duration::ZERO)? || {
+                        wait_readable(self.input, w, slice)?;
+                        if w.take() {
+                            return Ok(None);
+                        }
+                        event::poll(Duration::ZERO)?
+                    }
+                }
+            };
+            if ready {
                 match event::read()? {
                     CtEvent::Key(k) if k.kind != KeyEventKind::Release => {
                         if let Some(ev) = self.translate(k.code, k.modifiers)? {

@@ -8,9 +8,10 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::time::Duration;
 
 use super::{Backend, Change, lookup};
-use crate::model::{NodeId, NodeRef, Tree};
+use crate::model::{DirWalk, NodeId, NodeRef, Tree};
 
 /// Changes to entries of directories and to the files in them. Changes to
 /// a directory's own entry (a rename, a deletion) are reported to its
@@ -90,6 +91,9 @@ pub struct Fanotify {
     /// Directories were moved since then.
     moved: bool,
     buf: Vec<u64>,
+    /// The walk over the tree looking for other file systems, while
+    /// [`Backend::attach`] is under way.
+    attaching: Option<DirWalk<()>>,
 }
 
 impl Fanotify {
@@ -118,6 +122,7 @@ impl Fanotify {
             overflow: false,
             moved: false,
             buf: vec![0; BUFFER / 8],
+            attaching: None,
         };
         match f.mark(root) {
             Ok(()) => Ok(Some(f)),
@@ -230,19 +235,19 @@ impl Fanotify {
 
 impl Backend for Fanotify {
     /// Watches the other file systems the tree reaches into.
-    fn attach(&mut self, tree: &Tree) -> io::Result<()> {
+    fn attach(&mut self, tree: &Tree, budget: Duration) -> io::Result<bool> {
         let Some(root) = tree.root() else {
-            return Ok(());
+            return Ok(true);
         };
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            self.cover(tree, id)?;
-            stack.extend(
-                tree.children(id)
-                    .filter(|&c| tree[c].flags().is_walkable_dir()),
-            );
+        let mut walk = self
+            .attaching
+            .take()
+            .unwrap_or_else(|| DirWalk::new(tree, root, ()));
+        let done = walk.step(tree, budget, |id, ()| self.cover(tree, id))?;
+        if !done {
+            self.attaching = Some(walk);
         }
-        Ok(())
+        Ok(done)
     }
 
     /// File systems mounted on directories found by reading `dirs` are
@@ -388,7 +393,7 @@ mod tests {
     use crate::scan::ScanOptions;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
     fn changes_anywhere_below_are_reported() {
@@ -407,7 +412,7 @@ mod tests {
             ..ScanOptions::default()
         };
         let (tree, _) = collect(false, |c, o| crate::scan::scan(&p, &opts, c, o));
-        f.attach(&tree).unwrap();
+        while !f.attach(&tree, Duration::ZERO).unwrap() {}
 
         std::io::Write::write_all(
             &mut fs::OpenOptions::new()
