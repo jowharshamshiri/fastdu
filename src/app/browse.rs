@@ -648,8 +648,8 @@ impl App {
             self.browser.show_message(unwatched(&e));
         }
         let pending = Verifier::pending(&self.tree);
-        let completed = pending == 0 && before > 0;
-        if completed {
+        let first_read = pending == 0 && before > 0 && self.first_pass;
+        if first_read {
             self.first_pass = false;
         }
         let App {
@@ -670,7 +670,7 @@ impl App {
                 saver.changed();
             }
             let history = watcher.as_ref().and_then(Watcher::history);
-            if let Err(message) = saver.start_if_due(tree, completed, history) {
+            if let Err(message) = saver.start_if_due(tree, first_read, history) {
                 self.save_failed(message);
                 return Ok(true);
             }

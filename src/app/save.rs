@@ -97,17 +97,21 @@ impl Saver {
     }
 
     /// Begins a save if the tree changed and everything in it is current,
-    /// unless one was made recently. `completed` says that the tree just
-    /// became current, which is always worth saving.
+    /// unless one was made recently or one is still being written (it is
+    /// never waited for). `first_read` says that the whole tree was just
+    /// read for the first time in this session, which is always worth
+    /// saving; later changes are saved at most every [`SAVE_INTERVAL`]: the
+    /// cache may itself be in the tree, and writing it is a change.
     pub fn start_if_due(
         &mut self,
         tree: &Tree,
-        completed: bool,
+        first_read: bool,
         history: Option<History>,
     ) -> Result<(), String> {
         let current = tree.root().is_some_and(|r| tree[r].pending() == 0);
         let recent = self.last_start.is_some_and(|t| t.elapsed() < SAVE_INTERVAL);
-        if self.unsaved && current && !self.encoding() && (completed || !recent) {
+        let busy = !matches!(self.state, State::Idle);
+        if self.unsaved && current && !busy && (first_read || !recent) {
             self.start(tree, history)?;
         }
         Ok(())
