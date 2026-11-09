@@ -6,6 +6,7 @@
 //! [`crate::delete`]).
 
 mod browse;
+mod disk;
 mod engine;
 mod export;
 mod save;

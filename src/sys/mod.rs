@@ -293,6 +293,53 @@ pub fn open_dir_path(path: &[u8]) -> io::Result<OwnedFd> {
     Ok(dir)
 }
 
+/// The space of a file system, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsSpace {
+    /// Its size.
+    pub size: u64,
+    /// The space available to the user: without what is reserved for the
+    /// superuser.
+    pub free: u64,
+}
+
+/// The space of the file system holding the open file `fd`.
+///
+/// Linux and other systems ask `fstatvfs`, in fragments. macOS and FreeBSD
+/// ask `fstatfs`: macOS's `statvfs` counts blocks in 32 bits, which
+/// overflow on large volumes, and FreeBSD's `statfs` keeps the space
+/// available as a signed count, below zero once the superuser's reserve
+/// is in use (then nothing is available).
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+pub fn fs_space(fd: BorrowedFd<'_>) -> io::Result<FsSpace> {
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        let mut st = MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: valid fd; st is written completely on success.
+        cvt(unsafe { libc::fstatfs(fd.as_raw_fd(), st.as_mut_ptr()) })?;
+        // SAFETY: fstatfs succeeded.
+        let st = unsafe { st.assume_init() };
+        let block = u64::from(st.f_bsize);
+        Ok(FsSpace {
+            size: u64::from(st.f_blocks) * block,
+            free: u64::try_from(st.f_bavail).unwrap_or(0) * block,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    {
+        let mut st = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: valid fd; st is written completely on success.
+        cvt(unsafe { libc::fstatvfs(fd.as_raw_fd(), st.as_mut_ptr()) })?;
+        // SAFETY: fstatvfs succeeded.
+        let st = unsafe { st.assume_init() };
+        let fragment = st.f_frsize as u64;
+        Ok(FsSpace {
+            size: st.f_blocks as u64 * fragment,
+            free: st.f_bavail as u64 * fragment,
+        })
+    }
+}
+
 /// Removes `name` from `dir`; directories are removed with `AT_REMOVEDIR`.
 pub fn unlink_at(dir: BorrowedFd<'_>, name: &CStr, is_dir: bool) -> io::Result<()> {
     let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
@@ -402,6 +449,40 @@ mod tests {
         assert_eq!(followed.size, 10_000);
         let root = fstat(dir.as_fd()).unwrap();
         assert_eq!(root.kind, Kind::Dir);
+    }
+
+    /// The size and the space available, in KiB, as `df` reports them.
+    fn df_kib(dir: &str) -> (u64, u64) {
+        let out = std::process::Command::new("df")
+            .args(["-P", "-k", dir])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "df {dir}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let fields: Vec<&str> = text.lines().nth(1).unwrap().split_whitespace().collect();
+        let available: i64 = fields[3].parse().unwrap();
+        (fields[1].parse().unwrap(), available.max(0) as u64)
+    }
+
+    #[test]
+    fn file_system_space_agrees_with_df() {
+        let d = tempfile::tempdir().unwrap();
+        let temp = d.path().to_str().unwrap().to_owned();
+        for dir in [temp.as_str(), "/dev", "/"] {
+            let fd = open_dir(&CString::new(dir).unwrap()).unwrap();
+            let space = fs_space(fd.as_fd()).unwrap();
+            let (size, free) = df_kib(dir);
+            // df rounds parts of a KiB up.
+            assert!(
+                (space.size / 1024).abs_diff(size) <= 1,
+                "{dir}: {space:?}, df {size} KiB"
+            );
+            // Others may write meanwhile.
+            assert!(
+                (space.free / 1024).abs_diff(free) <= 16 * 1024,
+                "{dir}: {space:?}, df {free} KiB free"
+            );
+        }
     }
 
     #[test]

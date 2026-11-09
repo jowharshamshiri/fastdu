@@ -40,7 +40,7 @@ const FLAGS: [(&str, &str); 10] = [
 ];
 
 /// What the status panel says.
-const PANEL: [(&str, &str); 8] = [
+const PANEL: [(&str, &str); 9] = [
     ("Loading", "a cache or an imported file is being read"),
     ("Scanning", "directories are read for the first time"),
     ("Checking", "cached data or reported changes are read"),
@@ -49,6 +49,7 @@ const PANEL: [(&str, &str); 8] = [
     ("Stopped", "the directory can no longer be read"),
     ("Reading", "the directory read last"),
     ("Here", "directories left below this one (read first)"),
+    ("Disk", "its file system's free space and size"),
 ];
 
 const KEY_LINES: usize = 10;
@@ -237,6 +238,7 @@ mod tests {
         assert!(text[7].contains("The status panel (--panel top/bottom/left/right):"));
         assert!(text[9].contains("Loading     a cache or an imported file is being read"));
         assert!(text[16].contains("Here        directories left below this one (read first)"));
+        assert!(text[17].contains("Disk        its file system's free space and size"));
         assert!(!h.key(Key::Char('4')));
         assert!(render(&h)[8].contains("Fast"));
         assert!(!h.key(Key::Right));

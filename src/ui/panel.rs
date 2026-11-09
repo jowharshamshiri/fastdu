@@ -1,15 +1,16 @@
 //! The status panel next to the browser: what is going on (loading,
 //! scanning, checking, up to date), the directory read last, how much is
-//! left below the directory on screen (which is read first) and how
-//! changes are watched.
+//! left below the directory on screen (which is read first), how changes
+//! are watched, and the size and free space of the file system holding the
+//! directory on screen.
 
 use super::ViewOptions;
 use super::screen::{Rect, Role, Screen};
 use crate::cli::PanelSide;
 use crate::format::{char_width, crop, display_bytes, str_width, wrap_words};
 
-/// Height of the panel at the top or bottom: three lines and a rule.
-pub const BAR_ROWS: i32 = 4;
+/// Height of the panel at the top or bottom: four lines and a rule.
+pub const BAR_ROWS: i32 = 5;
 
 /// Width of the panel at a side of a screen `cols` wide, rule included.
 fn side_width(cols: i32) -> i32 {
@@ -84,6 +85,34 @@ pub enum Activity {
     Stopped(String),
 }
 
+/// The file system holding the directory on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Disk {
+    /// Nothing to tell: the data is imported (it may not be of this
+    /// system), or the file system is still being asked.
+    Unknown,
+    /// Its size and the space available to the user, in bytes.
+    Space { size: u64, free: u64 },
+    /// Asking failed, for this reason.
+    Failed(String),
+}
+
+impl Disk {
+    fn text(&self, opts: &ViewOptions) -> String {
+        let size = |bytes| {
+            let (v, unit) = opts.fmt.scale(bytes);
+            format!("{v:.1} {}", unit.trim_start())
+        };
+        match self {
+            Disk::Unknown => "-".to_owned(),
+            Disk::Space { size: total, free } => {
+                format!("{} free of {}", size(*free), size(*total))
+            }
+            Disk::Failed(why) => format!("unknown: {why}"),
+        }
+    }
+}
+
 /// Everything the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -98,6 +127,7 @@ pub struct Status {
     pub current: Option<Vec<u8>>,
     /// How changes are noticed.
     pub watching: String,
+    pub disk: Disk,
 }
 
 impl Status {
@@ -232,6 +262,16 @@ pub fn draw(s: &mut Screen, side: PanelSide, status: &Status, opts: &ViewOptions
             if right > label_width + 1 + str_width(&here) as i32 + 2 {
                 s.mvaddstr(first + 2, right, &watching);
             }
+
+            // The file system of the directory on screen.
+            s.bold(true);
+            s.mvaddstr(first + 3, 1, "Disk");
+            s.bold(false);
+            s.mvaddstr(
+                first + 3,
+                label_width + 1,
+                &crop(&status.disk.text(opts), value_width),
+            );
         }
         PanelSide::Left | PanelSide::Right => {
             let (rule, left) = match side {
@@ -253,6 +293,7 @@ pub fn draw(s: &mut Screen, side: PanelSide, status: &Status, opts: &ViewOptions
             let sections = [
                 ("Reading", wrap(&status.reading(), width, 4)),
                 ("Here", wrap_words(&status.here(opts), width, 2)),
+                ("Disk", wrap_words(&status.disk.text(opts), width, 2)),
                 ("Watching", wrap_words(&status.watching, width, 2)),
             ];
             for (label, lines) in sections {
@@ -300,6 +341,10 @@ mod tests {
             here: 9,
             current: Some(b"/home/user/projects/fastdu/target/debug/deps".to_vec()),
             watching: "whole file system".to_owned(),
+            disk: Disk::Space {
+                size: 500 << 30,
+                free: 123_456 << 20,
+            },
         }
     }
 
@@ -329,11 +374,11 @@ mod tests {
         };
         assert_eq!(
             layout(full, PanelSide::Bottom),
-            (r(0, 0, 20, 80), r(20, 0, 4, 80))
+            (r(0, 0, 19, 80), r(19, 0, 5, 80))
         );
         assert_eq!(
             layout(full, PanelSide::Top),
-            (r(4, 0, 20, 80), r(0, 0, 4, 80))
+            (r(5, 0, 19, 80), r(0, 0, 5, 80))
         );
         assert_eq!(
             layout(full, PanelSide::Left),
@@ -351,21 +396,23 @@ mod tests {
     #[test]
     fn bottom_panel_lines() {
         let rows = render(PanelSide::Bottom, &status(), 24, 80);
-        assert_eq!(rows[20], "─".repeat(80));
+        assert_eq!(rows[19], "─".repeat(80));
         assert_eq!(
-            rows[21],
+            rows[20],
             " Scanning    12,345 items, 678 directories to read"
         );
         assert_eq!(
-            rows[22],
+            rows[21],
             " Reading     /home/user/projects/fastdu/target/debug/deps"
         );
-        assert!(rows[23].starts_with(" Here        9 directories to go, read first"));
-        assert!(rows[23].ends_with("watching: whole file system"));
+        assert!(rows[22].starts_with(" Here        9 directories to go, read first"));
+        assert!(rows[22].ends_with("watching: whole file system"));
+        assert_eq!(rows[23], " Disk        120.6 GiB free of 500.0 GiB");
         // At the top, the rule is below the text.
         let rows = render(PanelSide::Top, &status(), 24, 80);
         assert!(rows[0].starts_with(" Scanning"));
-        assert_eq!(rows[3], "─".repeat(80));
+        assert_eq!(rows[3], " Disk        120.6 GiB free of 500.0 GiB");
+        assert_eq!(rows[4], "─".repeat(80));
     }
 
     #[test]
@@ -373,9 +420,9 @@ mod tests {
         let mut st = status();
         st.current = Some(format!("/{}/end", "x".repeat(100)).into_bytes());
         let rows = render(PanelSide::Bottom, &st, 24, 60);
-        assert!(rows[22].starts_with(" Reading     ..."));
-        assert!(rows[22].ends_with("xxx/end"));
-        assert_eq!(str_width(&rows[22]), 59);
+        assert!(rows[21].starts_with(" Reading     ..."));
+        assert!(rows[21].ends_with("xxx/end"));
+        assert_eq!(str_width(&rows[21]), 59);
     }
 
     #[test]
@@ -392,6 +439,9 @@ mod tests {
             .collect();
         assert!(text.contains("projects/fastdu/target/debug/deps"), "{text}");
         assert!(col.iter().any(|l| l.starts_with(" Watching")));
+        let disk = col.iter().position(|l| l.starts_with(" Disk ")).unwrap();
+        assert_eq!(col[disk + 1].trim_end(), " 120.6 GiB free of     │");
+        assert_eq!(col[disk + 2].trim_end(), " 500.0 GiB             │");
         // The rule faces the browser.
         let rows = render(PanelSide::Right, &status(), 24, 80);
         assert!(rows.iter().all(|r| r.chars().nth(56) == Some('│')));
@@ -404,13 +454,33 @@ mod tests {
         st.pending = 0;
         st.here = 0;
         let rows = render(PanelSide::Bottom, &st, 24, 80);
-        assert!(rows[21].starts_with(" Up to date  12,345 items"));
-        assert!(rows[23].starts_with(" Here        everything below is read  "));
+        assert!(rows[20].starts_with(" Up to date  12,345 items"));
+        assert!(rows[22].starts_with(" Here        everything below is read  "));
         st.activity = Activity::Loading {
             source: "cache".to_owned(),
         };
         let rows = render(PanelSide::Bottom, &st, 24, 80);
-        assert!(rows[21].starts_with(" Loading     cache, 12,345 items"));
+        assert!(rows[20].starts_with(" Loading     cache, 12,345 items"));
+    }
+
+    #[test]
+    fn the_disk_line_says_what_is_known() {
+        let mut st = status();
+        // Sizes follow the number format.
+        let rows = render(PanelSide::Bottom, &st, 24, 80);
+        assert_eq!(rows[23], " Disk        120.6 GiB free of 500.0 GiB");
+        st.disk = Disk::Space {
+            size: 4096 * 1000,
+            free: 0,
+        };
+        let rows = render(PanelSide::Bottom, &st, 24, 80);
+        assert_eq!(rows[23], " Disk        0.0 B free of 3.9 MiB");
+        st.disk = Disk::Unknown;
+        let rows = render(PanelSide::Bottom, &st, 24, 80);
+        assert_eq!(rows[23], " Disk        -");
+        st.disk = Disk::Failed("No such file or directory".to_owned());
+        let rows = render(PanelSide::Bottom, &st, 24, 80);
+        assert_eq!(rows[23], " Disk        unknown: No such file or directory");
     }
 
     #[test]

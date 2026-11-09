@@ -144,7 +144,12 @@ The panel (at the bottom unless `--panel` says otherwise) shows:
 - *Reading*: the directory read last;
 - *Here*: how many directories below the one on screen are still to read;
   they are read first;
-- *watching*: how changes are noticed (see below).
+- *watching*: how changes are noticed (see below);
+- *Disk*: the free space and the size of the file system holding the
+  directory on screen, as the system reports them (free space is what is
+  available to you, without the superuser's reserve). It follows the view
+  onto other file systems and is asked again every second. Imported data
+  shows `-`: it may not be of this system.
 
 The help window (`?`) explains these on its *Panel* page.
 

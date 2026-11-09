@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::disk::DiskProbe;
 use super::save::Saver;
 use crate::build::TreeBuilder;
 use crate::cache::CacheDir;
@@ -23,7 +24,7 @@ use crate::job::{Destination, ScanJob, ScanMsg, Source};
 use crate::model::{Flags, NodeId, NodeRef, Tree};
 use crate::scan::{Outcome, Root, ScanOptions};
 use crate::ui::listing::{Listing, Sort};
-use crate::ui::panel::{Activity, Status};
+use crate::ui::panel::{Activity, Disk, Status};
 use crate::ui::term::Waker;
 use crate::verify::{Focus, Verifier};
 use crate::watch::{self, Change, Watcher};
@@ -284,6 +285,9 @@ struct Engine {
     deletion: Option<DeleteJob>,
     /// Deletion messages received while waiting, not handled yet.
     delete_ready: VecDeque<DeleteMsg>,
+    /// Measures the file system of the open directory; `None` for imported
+    /// data, which may not be of this system.
+    disk: Option<DiskProbe>,
 
     /// The open directory and its path, to find it again when it is
     /// replaced in the tree.
@@ -338,6 +342,7 @@ impl Engine {
             attaching: false,
             deletion: None,
             delete_ready: VecDeque::new(),
+            disk: None,
             open: None,
             sort: Sort::default(),
             hide: false,
@@ -460,7 +465,11 @@ impl Engine {
     }
 
     fn set_open(&mut self, id: NodeId) {
-        self.open = Some((self.tree.node_ref(id), self.tree.path_of(id)));
+        let path = self.tree.path_of(id);
+        if let Some(probe) = &mut self.disk {
+            probe.show(&path);
+        }
+        self.open = Some((self.tree.node_ref(id), path));
         self.listing_now = true;
     }
 
@@ -514,6 +523,7 @@ impl Engine {
             self.message(notice);
         }
         self.top = Some(root);
+        self.disk = Some(DiskProbe::spawn().map_err(|e| job_error(&e))?);
         match found {
             Some(found) => {
                 let kind = LoadKind::Cache {
@@ -999,7 +1009,8 @@ impl Engine {
     }
 
     /// What the status panel shows.
-    fn status(&self, phase: Phase) -> Status {
+    fn status(&mut self, phase: Phase) -> Status {
+        let disk = self.disk.as_mut().map_or(Disk::Unknown, DiskProbe::disk);
         let tree = &self.tree;
         let pending = Verifier::pending(tree);
         let here = self.open_id().map_or(0, |d| tree[d].pending());
@@ -1021,6 +1032,7 @@ impl Engine {
                 here,
                 current: Some(l.current.clone()),
                 watching,
+                disk,
             };
         }
         let activity = match (phase, &self.stopped, &self.origin) {
@@ -1045,6 +1057,7 @@ impl Engine {
             here,
             current,
             watching,
+            disk,
         }
     }
 

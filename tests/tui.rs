@@ -37,7 +37,7 @@ fn start(args: &[&str], dir: &Path) -> Tui {
 
 /// The row of the browser's footer on a 24-row screen with the panel at
 /// the bottom.
-const FOOTER: u16 = 19;
+const FOOTER: u16 = 18;
 
 #[test]
 fn listing_navigation_and_quit() {
@@ -56,8 +56,9 @@ fn listing_navigation_and_quit() {
     assert!(t.row(FOOTER).starts_with(" Total disk usage:"));
     assert!(t.row(FOOTER).ends_with("Items: 7"));
     // The status panel below.
-    assert_eq!(t.row(20), "─".repeat(80));
-    assert!(t.row(21).starts_with(" Up to date  8 items"));
+    assert_eq!(t.row(19), "─".repeat(80));
+    assert!(t.row(20).starts_with(" Up to date  8 items"));
+    assert!(t.row(23).starts_with(" Disk "));
     t.send(ENTER);
     t.wait_for(" f1");
     assert!(t.row(1).contains("/big"));
@@ -239,6 +240,9 @@ fn imported_trees_are_not_modified() {
     let mut t = Tui::spawn(&["-f", "export.json"], d.path(), 24, 80);
     t.wait_for("[imported]");
     t.wait_for("/big");
+    // The data may be of another system: its file system is not asked.
+    t.wait_for("Imported");
+    assert_eq!(t.row(23), " Disk        -");
     t.send("d");
     t.wait_for("File deletion not available for imported directories.");
     t.send(" ");
@@ -368,7 +372,7 @@ fn resize_redraws_at_the_new_size() {
     let mut t = start(&[], d.path());
     t.resize(30, 100);
     t.wait_until("footer above the panel", |_| {
-        t.row(25).starts_with(" Total disk usage:")
+        t.row(24).starts_with(" Total disk usage:")
     });
     t.resize(12, 40);
     t.wait_for("Warning: terminal too small,");
@@ -770,8 +774,9 @@ fn the_status_panel_goes_where_asked() {
     };
     let t = start("top");
     assert!(t.row(0).starts_with(" Up to date  8 items"));
-    assert_eq!(t.row(3), "─".repeat(80));
-    assert!(t.row(4).starts_with("fastdu "));
+    assert!(t.row(3).starts_with(" Disk "));
+    assert_eq!(t.row(4), "─".repeat(80));
+    assert!(t.row(5).starts_with("fastdu "));
     assert!(t.row(23).starts_with(" Total disk usage:"));
     quit(t);
 
@@ -787,5 +792,115 @@ fn the_status_panel_goes_where_asked() {
     let t = start("right");
     assert!(t.row(0).starts_with("fastdu "));
     assert!(t.row(0).contains("│ Up to date"));
+    quit(t);
+}
+
+/// The size and the space available to the user of the file system
+/// holding `dir`, in bytes, as `df` reports them.
+fn df(dir: &Path) -> (u64, u64) {
+    let out = std::process::Command::new("df")
+        .args(["-P", "-k"])
+        .arg(dir)
+        .output()
+        .expect("df runs");
+    assert!(out.status.success(), "df {}: {out:?}", dir.display());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text
+        .lines()
+        .nth(1)
+        .expect("df prints a line per file system");
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let blocks: u64 = fields[1].parse().unwrap();
+    // Space beyond what is reserved for the superuser shows as negative.
+    let available: i64 = fields[3].parse().unwrap();
+    (blocks * 1024, available.max(0) as u64 * 1024)
+}
+
+/// A size as the interface shows it, `12.3 GiB`, in bytes, with the most
+/// the rounding to one decimal can be off by.
+fn shown_bytes(text: &str) -> (f64, f64) {
+    let (value, unit) = text.trim().split_once(' ').expect("value and unit");
+    let unit = match unit.trim() {
+        "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024f64.powi(2),
+        "GiB" => 1024f64.powi(3),
+        "TiB" => 1024f64.powi(4),
+        "PiB" => 1024f64.powi(5),
+        other => panic!("unit {other:?} in {text:?}"),
+    };
+    (value.parse::<f64>().unwrap() * unit, 0.05 * unit)
+}
+
+/// Waits until the panel's Disk line shows `dir`'s file system, as `df`
+/// reports it; returns the line.
+fn wait_for_disk_of(t: &Tui, row: u16, dir: &Path) -> String {
+    let (size, free) = df(dir);
+    // What others write meanwhile moves the free space a little.
+    let slack = 16.0 * 1024.0 * 1024.0;
+    let close = |text: &str, bytes: u64, slack: f64| {
+        let (shown, rounding) = shown_bytes(text);
+        (shown - bytes as f64).abs() <= rounding + slack
+    };
+    t.wait_until(&format!("the Disk line of {}", dir.display()), |_| {
+        let line = t.row(row);
+        let Some(value) = line.strip_prefix(" Disk").map(str::trim) else {
+            return false;
+        };
+        let Some((f, s)) = value.split_once(" free of ") else {
+            return false;
+        };
+        close(f, free, slack) && close(s, size, 0.0)
+    });
+    t.row(row)
+}
+
+#[test]
+fn the_panel_shows_the_size_and_free_space_of_the_file_system_on_screen() {
+    let d = sample();
+    let t = start(&[], d.path());
+    let line = wait_for_disk_of(&t, 23, d.path());
+    // The space used is not shown: only the size and what is free.
+    assert!(!line.contains("used"), "{line}");
+    quit(t);
+}
+
+/// /dev and /dev/pts are different file systems on Linux: devpts has no
+/// space of its own, devtmpfs has some.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_disk_line_follows_the_view_to_another_file_system() {
+    use std::os::unix::fs::MetadataExt;
+    let dev = Path::new("/dev");
+    let pts = Path::new("/dev/pts");
+    assert_ne!(
+        fs::metadata(dev).unwrap().dev(),
+        fs::metadata(pts).unwrap().dev(),
+        "/dev/pts is expected to be a file system of its own"
+    );
+    assert_ne!(
+        df(dev).0,
+        df(pts).0,
+        "/dev and /dev/pts are expected to differ in size"
+    );
+    // Where `pts` is when the listing is sorted by name.
+    let mut names: Vec<Vec<u8>> = fs::read_dir(dev)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+        .collect();
+    names.sort();
+    let index = names.iter().position(|n| n == b"pts").unwrap();
+
+    let mut t = start(&[], dev);
+    wait_for_disk_of(&t, 23, dev);
+    t.send("n");
+    t.send("\x1b[H");
+    t.send(&DOWN.repeat(index));
+    t.send(ENTER);
+    t.wait_until("/dev/pts on screen", |_| t.row(1).contains("--- /dev/pts "));
+    wait_for_disk_of(&t, 23, pts);
+    t.send(LEFT);
+    t.wait_until("/dev on screen", |_| t.row(1).contains("--- /dev "));
+    wait_for_disk_of(&t, 23, dev);
     quit(t);
 }
