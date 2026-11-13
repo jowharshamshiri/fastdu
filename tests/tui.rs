@@ -789,8 +789,16 @@ fn the_status_panel_goes_where_asked() {
     let here = (0..24)
         .find(|&r| t.row(r).starts_with(" Here "))
         .unwrap_or_else(|| panic!("no Here section:\n{}", t.screen()));
-    assert!(t.row(here + 1).starts_with(" everything below is   │"), "{}", t.screen());
-    assert!(t.row(here + 2).starts_with(" read                  │"), "{}", t.screen());
+    assert!(
+        t.row(here + 1).starts_with(" everything below is   │"),
+        "{}",
+        t.screen()
+    );
+    assert!(
+        t.row(here + 2).starts_with(" read                  │"),
+        "{}",
+        t.screen()
+    );
     quit(t);
 
     let t = start("right");

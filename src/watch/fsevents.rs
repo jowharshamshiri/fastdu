@@ -317,3 +317,111 @@ impl Drop for FsEvents {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::model::{Attach, Flags, NewNode};
+
+    fn add(t: &mut Tree, at: Attach, name: &[u8]) -> NodeId {
+        t.insert(
+            at,
+            NewNode {
+                name: name.into(),
+                flags: Flags::DIR,
+                ..NewNode::default()
+            },
+        )
+    }
+
+    /// The changes reported until `enough` holds of them.
+    fn changes_until(
+        w: &mut FsEvents,
+        t: &Tree,
+        enough: impl Fn(&[Change]) -> bool,
+    ) -> Vec<Change> {
+        let start = Instant::now();
+        let mut all = Vec::new();
+        while !enough(&all) {
+            assert!(start.elapsed() < Duration::from_secs(20), "only {all:?}");
+            std::thread::sleep(Duration::from_millis(50));
+            all.extend(w.changes(t).unwrap());
+        }
+        all
+    }
+
+    #[test]
+    fn the_history_replays_the_changes_made_since_and_says_when_it_is_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        let path = p.as_os_str().as_bytes();
+        fs::create_dir(p.join("quiet")).unwrap();
+        fs::create_dir(p.join("busy")).unwrap();
+        let mut t = Tree::new(false);
+        let root = add(&mut t, Attach::Root, path);
+        let quiet = add(&mut t, Attach::Child(root), b"quiet");
+        let busy = add(&mut t, Attach::Child(root), b"busy");
+
+        // A first run: once it is told of a change, every earlier one has
+        // been passed on too, so its position covers making the tree.
+        let mut first = FsEvents::start(path, None).unwrap();
+        fs::write(p.join("seen"), b"s").unwrap();
+        changes_until(&mut first, &t, |c| c.contains(&Change::Dir(root)));
+        let h = first.history().expect("the volume keeps a history");
+        assert!(usable(path, &h));
+        drop(first);
+
+        // While no run watches, only `busy` changes.
+        fs::write(p.join("busy/new"), b"n").unwrap();
+
+        let mut second = FsEvents::start(path, Some(h)).unwrap();
+        let c = changes_until(&mut second, &t, |c| c.contains(&Change::HistoryComplete));
+        assert!(c.contains(&Change::Dir(busy)), "{c:?}");
+        for unchanged in [root, quiet] {
+            assert!(
+                !c.iter()
+                    .any(|&x| x == Change::Dir(unchanged) || x == Change::Subtree(unchanged)),
+                "{c:?}"
+            );
+        }
+        assert!(second.history().unwrap().event_id > h.event_id);
+
+        // Live changes go on after the history.
+        fs::write(p.join("quiet/later"), b"l").unwrap();
+        changes_until(&mut second, &t, |c| c.contains(&Change::Dir(quiet)));
+    }
+
+    #[test]
+    fn a_position_ahead_of_the_volume_or_of_another_volume_is_not_replayed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        let path = p.as_os_str().as_bytes();
+        let volume = volume_of(path).expect("the volume has an identity");
+        // SAFETY: plain call.
+        let now = unsafe { FSEventsGetCurrentEventId() };
+        assert!(usable(
+            path,
+            &History {
+                event_id: now,
+                volume
+            }
+        ));
+        let ahead = History {
+            event_id: now + 1_000_000_000,
+            volume,
+        };
+        assert!(!usable(path, &ahead));
+        let mut other = volume;
+        other[0] ^= 0xff;
+        assert!(!usable(
+            path,
+            &History {
+                event_id: now,
+                volume: other
+            }
+        ));
+    }
+}
