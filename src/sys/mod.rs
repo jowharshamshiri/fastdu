@@ -508,10 +508,12 @@ mod tests {
     #[test]
     fn long_paths_are_opened_in_pieces() {
         let d = tempfile::tempdir().unwrap();
-        let mut path = d.path().to_path_buf();
+        // Directories are opened by canonical path, which has no symlinks.
+        let p = d.path().canonicalize().unwrap();
+        let mut path = p.clone();
         // 30 levels of 200-byte names: beyond PATH_MAX.
         let name = "n".repeat(200);
-        let base = CString::new(d.path().as_os_str().as_encoded_bytes()).unwrap();
+        let base = CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
         let mut fd = open_dir(&base).unwrap();
         let cname = CString::new(name.clone()).unwrap();
         for _ in 0..30 {
@@ -531,8 +533,8 @@ mod tests {
             fstat(fd.as_fd()).unwrap().ino
         );
         // Reached through a symlink, the same long path is refused.
-        let link = d.path().join("link");
-        std::os::unix::fs::symlink(d.path().join(&name), &link).unwrap();
+        let link = p.join("link");
+        std::os::unix::fs::symlink(p.join(&name), &link).unwrap();
         let mut through = link.clone();
         for _ in 1..30 {
             through.push(&name);

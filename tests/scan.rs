@@ -373,7 +373,10 @@ fn export_and_import_reproduce_the_scanned_tree() {
     fs::hard_link(p.join("x/y/f"), p.join("x/hl")).unwrap();
     fs::write(p.join("we\"ird\nname\\"), b"q").unwrap();
     symlink("x", p.join("lnk")).unwrap();
-    fs::write(p.join(OsStr::from_bytes(b"bad\xffutf8")), b"z").unwrap();
+    // APFS refuses names that are not UTF-8 (EILSEQ).
+    if cfg!(not(target_os = "macos")) {
+        fs::write(p.join(OsStr::from_bytes(b"bad\xffutf8")), b"z").unwrap();
+    }
     let mut opts = two_threads();
     opts.excludes.add(b"*.skip");
     fs::write(p.join("a.skip"), b"zz").unwrap();
@@ -749,6 +752,10 @@ fn checking_a_subtree_again_finds_changes_with_consistent_totals() {
     fs::remove_file(p.join("a/sub/old")).unwrap();
     fs::remove_dir(p.join("a/sub/deeper")).unwrap();
     fs::write(p.join("a/new"), vec![0u8; 90_000]).unwrap();
+    // What the tree is to show: `a` as it is now, `b` as it was before the
+    // change below, which is not asked for. (A file added to `b` also
+    // changes the size of `b` itself on some file systems, such as APFS.)
+    let expected = describe(&scan_tree(p, &two_threads()));
     fs::write(p.join("b/unseen"), vec![0u8; 5_000]).unwrap();
 
     let a = find(&t, "a");
@@ -757,12 +764,7 @@ fn checking_a_subtree_again_finds_changes_with_consistent_totals() {
     assert!(!t.is_current(a) && t.is_current(find(&t, "b")));
     verify_all(&mut t, &mut v, a);
     assert!(t.is_current(t.root().unwrap()));
-
-    // Everything below `a` is current again; `b` was not asked for.
-    let mut fresh = scan_tree(p, &two_threads());
-    let unseen = find(&fresh, "b/unseen");
-    fresh.remove_subtree(unseen);
-    assert_eq!(describe(&t), describe(&fresh));
+    assert_eq!(describe(&t), expected);
 }
 
 #[test]

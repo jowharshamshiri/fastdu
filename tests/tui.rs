@@ -784,9 +784,13 @@ fn the_status_panel_goes_where_asked() {
     assert!(t.row(0).starts_with(" Up to date"));
     assert!(t.row(0).contains("│fastdu "));
     assert!(t.row(23).contains("│ Total disk usage:"));
-    // Text wraps at words.
-    assert!(t.row(7).starts_with(" everything below is   │"));
-    assert!(t.row(8).starts_with(" read                  │"));
+    // Text wraps at words. The path read above it takes as many rows as
+    // the temporary directory's path needs.
+    let here = (0..24)
+        .find(|&r| t.row(r).starts_with(" Here "))
+        .unwrap_or_else(|| panic!("no Here section:\n{}", t.screen()));
+    assert!(t.row(here + 1).starts_with(" everything below is   │"), "{}", t.screen());
+    assert!(t.row(here + 2).starts_with(" read                  │"), "{}", t.screen());
     quit(t);
 
     let t = start("right");

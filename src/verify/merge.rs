@@ -355,15 +355,17 @@ mod tests {
     #[test]
     fn excluded_and_vanished_directories_defer_to_their_parent() {
         let d = tempfile::tempdir().unwrap();
-        fs::create_dir_all(d.path().join("cache")).unwrap();
+        // Directories are read by canonical path, which has no symlinks.
+        let p = d.path().canonicalize().unwrap();
+        fs::create_dir_all(p.join("cache")).unwrap();
         let opts = ScanOptions {
             exclude_caches: true,
             ..opts()
         };
-        let meta = fs::metadata(d.path()).unwrap();
+        let meta = fs::metadata(&p).unwrap();
         use std::os::unix::fs::MetadataExt;
         let reader = DirReader::new(opts, meta.dev(), crate::scan::Cancel::new());
-        let cache = d.path().join("cache");
+        let cache = p.join("cache");
         assert!(matches!(
             reader.read(cache.as_os_str().as_bytes()),
             DirRead::Read { .. }
@@ -377,7 +379,7 @@ mod tests {
             reader.read(cache.as_os_str().as_bytes()),
             DirRead::Excluded
         ));
-        let gone = d.path().join("gone");
+        let gone = p.join("gone");
         assert!(matches!(
             reader.read(gone.as_os_str().as_bytes()),
             DirRead::Unavailable(_)
