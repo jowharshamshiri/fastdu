@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod build;
+pub mod build_info;
 pub mod cache;
 pub mod cli;
 pub mod delete;
@@ -15,3 +16,8 @@ pub mod sys;
 pub mod ui;
 pub mod verify;
 pub mod watch;
+
+// The rules build.rs stamps `--build-info` by, held by their tests here.
+#[cfg(test)]
+#[path = "../build/stamp.rs"]
+mod stamp;

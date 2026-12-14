@@ -43,6 +43,66 @@ fn version_and_help() {
     assert_eq!(help, stdout_of(&["-?"]));
 }
 
+/// The commit of the checkout the tests run from, as git names it, when it
+/// holds no change nobody committed: what a build of it says it was built
+/// from.
+fn checkout_commit() -> Option<String> {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let clean = git(&["status", "--porcelain", "--untracked-files=normal"]).is_empty();
+    clean.then(|| git(&["rev-parse", "HEAD"]))
+}
+
+#[test]
+fn build_info_names_the_program_its_version_and_commit() {
+    // Built by the tests, with no release line: nothing names a channel.
+    let out = Cmd::new(BIN)
+        .arg("--build-info")
+        .env_remove("LC_ALL")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let commit = match checkout_commit() {
+        Some(commit) => format!("\"{commit}\""),
+        None => "null".to_owned(),
+    };
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "{{\"program\":\"fastdu\",\"version\":\"{}\",\"commit\":{commit},\"release\":null}}\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn build_info_is_asked_for_alone() {
+    let out = Cmd::new(BIN)
+        .args(["--build-info", "-t2"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
 #[test]
 fn option_errors_exit_with_status_1() {
     cmd()

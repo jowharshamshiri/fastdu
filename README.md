@@ -239,3 +239,19 @@ rather than partly loaded.
 0 on success, including quitting or aborting a scan; 1 on invalid options,
 files that cannot be opened, fatal scan or import errors, and terminal
 failures.
+
+## Build information
+
+`fastdu --build-info`, given alone, prints one line of JSON saying what the
+program is: its name, its version, the commit it was built from (`null` when
+it was built from a tree with uncommitted changes or with no git metadata),
+and, for a released program, the release line it was released on (`null` for
+any other build):
+
+```
+{"program":"fastdu","version":"…","commit":"…","release":{"channel":"release","registry":"https://releases.bahramj.com","environment":"prod"}}
+```
+
+## License
+
+MIT; see [LICENSE](LICENSE).

@@ -1,9 +1,10 @@
 [package]
 name = "fastdu"
-version = "0.19.278"
+version = "0.21.295"
 edition = "2024"
 description = "Disk usage analyzer with an interactive terminal browser"
 readme = "README.md"
+license = "MIT"
 
 [[bin]]
 name = "fastdu"

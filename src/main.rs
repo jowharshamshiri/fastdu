@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use fastdu::app::{self, AppError};
+use fastdu::build_info;
 use fastdu::cli::{self, Command, PROGRAM, VERSION};
 use fastdu::errors::strerror;
 use fastdu::ui::term;
@@ -28,6 +29,13 @@ fn main() -> ExitCode {
         term::emergency_restore();
         default_hook(info);
     }));
+
+    let mut arguments = std::env::args_os().skip(1);
+    if let (Some(first), None) = (arguments.next(), arguments.next())
+        && first == build_info::ARGUMENT
+    {
+        return print_stdout(&format!("{}\n", build_info::json()));
+    }
 
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(c) => c,
