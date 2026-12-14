@@ -396,17 +396,25 @@ fn deep_chains_need_few_descriptors() {
 #[test]
 fn running_out_of_descriptors_is_not_fatal() {
     let d = tempfile::tempdir().unwrap();
-    // The chain first, the side directories after: on file systems that
-    // list entries in the order they were made, each level's deeper
-    // directory then comes before its unread side directories, so every
-    // level stays open while the chain is read.
-    let levels = nest(d.path(), (0..100).map(|i| format!("d{i}")));
-    for level in &levels[1..] {
+    // Each level holds side directories made before its deeper directory
+    // and side directories made after it. File systems list entries in the
+    // order they were made (most), in the reverse order (tmpfs), or by hash,
+    // and in each some side directories come after the deeper one, still
+    // unread when the chain is entered: every level stays open while the
+    // chain is read.
+    let mut level = OwnedFd::from(fs::File::open(d.path()).unwrap());
+    for i in 0..100 {
         for s in 0..3 {
-            mkdir_below(level, &format!("side{s}"));
+            mkdir_below(&level, &format!("before{s}"));
         }
+        let deeper = format!("d{i}");
+        mkdir_below(&level, &deeper);
+        for s in 0..3 {
+            mkdir_below(&level, &format!("after{s}"));
+        }
+        level = open_below(&level, &deeper);
     }
-    drop(levels);
+    drop(level);
     let (ok, out) = export_with_fd_limit(d.path(), 10);
     assert!(ok);
     assert!(out.contains("\"read_error\":true"), "{out}");
