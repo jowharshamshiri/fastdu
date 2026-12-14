@@ -5,6 +5,9 @@ shows which directories use the most space, and lets you browse, inspect and
 delete files from a full-screen interface. Scans can be exported to a JSON or
 binary file and browsed later or on another machine.
 
+fastdu started as a Rust rewrite of [ncdu](https://dev.yorhel.nl/ncdu), Yoran
+Heling's disk usage analyzer ([its repository](https://code.blicky.net/yorhel/ncdu)).
+
 The browser opens at once: directories show up as they are read, the one on
 screen first, and a status panel tells what is being read and how far it got.
 Later runs start from a cache of the previous scan and check it while you
