@@ -45,9 +45,13 @@ fn version_and_help() {
 
 /// The commit of the checkout the tests run from, as git names it, when it
 /// holds no change nobody committed: what a build of it says it was built
-/// from.
+/// from. A copy of the source with no git metadata, such as an unpacked
+/// archive, is no checkout, and names none.
 fn checkout_commit() -> Option<String> {
     let root = env!("CARGO_MANIFEST_DIR");
+    if !std::path::Path::new(root).join(".git").exists() {
+        return None;
+    }
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")

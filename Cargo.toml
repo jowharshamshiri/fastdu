@@ -1,6 +1,6 @@
 [package]
 name = "fastdu"
-version = "0.23.314"
+version = "0.24.318"
 edition = "2024"
 description = "Disk usage analyzer with an interactive terminal browser"
 readme = "README.md"
