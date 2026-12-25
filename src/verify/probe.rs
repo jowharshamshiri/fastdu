@@ -120,7 +120,9 @@ impl Probe {
             .expect("the probe thread waits for its entries");
     }
 
-    /// The next message, if one is ready; `None` also after `Done`.
+    /// The next message, if one is ready. Panics if the probe's thread
+    /// panicked, and also after [`ProbeMsg::Done`], when the thread has ended:
+    /// the probe is dropped then, not asked again.
     pub fn try_recv(&self) -> Option<ProbeMsg> {
         match self.rx.try_recv() {
             Ok(m) => Some(m),
