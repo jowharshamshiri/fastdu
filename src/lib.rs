@@ -16,6 +16,7 @@ pub mod sys;
 pub mod ui;
 pub mod verify;
 pub mod watch;
+pub mod worker;
 
 // The rules build.rs stamps `--build-info` by, held by their tests here.
 #[cfg(test)]

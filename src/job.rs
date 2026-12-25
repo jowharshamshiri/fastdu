@@ -7,8 +7,7 @@
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::cache::format::{self, Encoder, HeaderMeta};
@@ -16,6 +15,7 @@ use crate::cache::{self, Found};
 use crate::cli::ExportFormat;
 use crate::export::Exporter;
 use crate::scan::{self, Cancel, Event, Item, Outcome, Output, ScanOptions, output_error};
+use crate::worker::Worker;
 
 /// How often progress is reported and pending items are passed on.
 const REPORT_INTERVAL: Duration = Duration::from_millis(50);
@@ -104,13 +104,12 @@ pub struct Report {
     pub items: u64,
 }
 
+/// What a job sends while it runs; all its items and a final report come
+/// before it ends.
 #[derive(Debug)]
 pub enum ScanMsg {
     Batch(Vec<Event>),
     Progress(Report),
-    /// The last message of a job. All its items and a final report have
-    /// been sent before it.
-    Finished(Outcome),
 }
 
 /// Keeps track of the position and reports it at most every
@@ -134,7 +133,7 @@ impl Reporter {
     }
 
     /// Sends a message. The receiver only goes away when the job was
-    /// cancelled (see [`ScanJob`]'s `Drop`), and a cancelled producer stops
+    /// cancelled (by dropping the [`ScanJob`]), and a cancelled producer stops
     /// on its own, so a failed send needs no further handling.
     fn send(&self, msg: ScanMsg) {
         let _ = self.tx.send(msg);
@@ -263,8 +262,8 @@ impl Output for Export {
     }
 }
 
-fn run(source: Source, destination: Destination, cancel: &Cancel, tx: Sender<ScanMsg>) {
-    let outcome = match destination {
+fn run(source: Source, destination: Destination, cancel: &Cancel, tx: &Sender<ScanMsg>) -> Outcome {
+    match destination {
         Destination::Tree => {
             let mut out = Forward {
                 batch: Vec::with_capacity(BATCH_SIZE),
@@ -322,9 +321,7 @@ fn run(source: Source, destination: Destination, cancel: &Cancel, tx: Sender<Sca
                 other => other,
             }
         }
-    };
-    // As in Reporter::send: only a cancelled job has no receiver.
-    let _ = tx.send(ScanMsg::Finished(outcome));
+    }
 }
 
 /// The current time in seconds since the epoch.
@@ -335,58 +332,15 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// A running scan, import or export.
-pub struct ScanJob {
-    rx: Receiver<ScanMsg>,
-    cancel: Cancel,
-    thread: Option<JoinHandle<()>>,
-}
+/// A running scan, import or export; its result is how it ended. Dropping it
+/// is the only way to cancel it: scans do not change anything, so there is no
+/// need to wait for the end.
+pub type ScanJob = Worker<ScanMsg, Outcome>;
 
 impl ScanJob {
     pub fn spawn(source: Source, destination: Destination) -> io::Result<ScanJob> {
-        let (tx, rx) = mpsc::channel();
-        let cancel = Cancel::new();
-        let job_cancel = cancel.clone();
-        let thread = thread::Builder::new()
-            .name("fastdu-scan".to_owned())
-            .spawn(move || run(source, destination, &job_cancel, tx))?;
-        Ok(ScanJob {
-            rx,
-            cancel,
-            thread: Some(thread),
+        Worker::start("fastdu-scan", move |tx, cancel| {
+            run(source, destination, cancel, tx)
         })
-    }
-
-    /// The next message, waiting at most `timeout`.
-    pub fn recv(&mut self, timeout: Duration) -> Option<ScanMsg> {
-        match self.rx.recv_timeout(timeout) {
-            Ok(msg) => Some(msg),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => {
-                // The thread ended without its final message: it panicked.
-                let thread = self.thread.take().expect("job thread joined twice");
-                match thread.join() {
-                    Err(panic) => std::panic::resume_unwind(panic),
-                    Ok(()) => unreachable!("scan job ended without reporting"),
-                }
-            }
-        }
-    }
-
-    /// Waits for the thread after its [`ScanMsg::Finished`] message.
-    pub fn finish(mut self) {
-        let thread = self.thread.take().expect("job thread joined twice");
-        if let Err(panic) = thread.join() {
-            std::panic::resume_unwind(panic);
-        }
-    }
-}
-
-impl Drop for ScanJob {
-    /// Abandons the job: it is cancelled and left to end on its own. Scans
-    /// do not change anything, so there is no need to wait for a thread
-    /// that may be blocked reading a slow file system or pipe.
-    fn drop(&mut self) {
-        self.cancel.cancel();
     }
 }

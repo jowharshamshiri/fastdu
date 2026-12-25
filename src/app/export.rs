@@ -12,6 +12,7 @@ use crate::ui::browser::Browser;
 use crate::ui::dialogs::{self, ExportView};
 use crate::ui::screen::Screen;
 use crate::ui::term::Event as Input;
+use crate::worker::Next;
 
 /// Runs an export from `source` with feedback `ui`.
 pub(super) fn run(
@@ -72,15 +73,16 @@ fn drive(
     // Nothing is shown on the status line before the first report.
     let mut reported = false;
     session.reset_timers();
-    let outcome = loop {
-        match job.recv(INPUT_INTERVAL) {
-            Some(ScanMsg::Batch(_)) => unreachable!("an export job sends no items"),
-            Some(ScanMsg::Progress(report)) => {
+    loop {
+        job.wait(INPUT_INTERVAL);
+        match job.poll() {
+            Next::Message(ScanMsg::Batch(_)) => unreachable!("an export job sends no items"),
+            Next::Message(ScanMsg::Progress(report)) => {
                 update(&mut view, report);
                 reported = true;
             }
-            Some(ScanMsg::Finished(outcome)) => break outcome,
-            None => {}
+            Next::Ended => break,
+            Next::Nothing => {}
         }
         match ui {
             ScanUi::None => {}
@@ -106,8 +108,8 @@ fn drive(
                 }
             }
         }
-    };
-    job.finish();
+    }
+    let outcome = job.finish();
     if ui == ScanUi::Line && outcome == Outcome::Complete {
         eprintln!("\r{}", view.status_line());
     }

@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "fastdu"
-version = "0.24.318"
+version = "0.25.323"
 dependencies = [
  "assert_cmd",
  "crossterm",

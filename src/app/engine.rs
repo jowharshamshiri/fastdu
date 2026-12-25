@@ -17,7 +17,7 @@ use super::disk::DiskProbe;
 use super::save::Saver;
 use crate::build::TreeBuilder;
 use crate::cache::CacheDir;
-use crate::delete::{Decision, DeleteJob, DeleteMsg, DeletePlan};
+use crate::delete::{Decision, DeleteJob, DeleteMsg, DeletePlan, Deleted};
 use crate::errors::strerror;
 use crate::format::display_bytes;
 use crate::job::{Destination, ScanJob, ScanMsg, Source};
@@ -28,6 +28,7 @@ use crate::ui::panel::{Activity, Disk, Status};
 use crate::ui::term::Waker;
 use crate::verify::{Focus, Verifier};
 use crate::watch::{self, Change, Watcher};
+use crate::worker::Next;
 
 /// What the engine is asked to do. Commands that change the listing carry
 /// a sequence number, which the listing made after them answers.
@@ -138,8 +139,6 @@ struct Loading {
     job: ScanJob,
     builder: TreeBuilder,
     kind: LoadKind,
-    /// Messages received while waiting, not applied yet.
-    ready: VecDeque<ScanMsg>,
     items: u64,
     current: Vec<u8>,
     /// The top-level directory of a cache was found to be the scanned one.
@@ -283,8 +282,6 @@ struct Engine {
     /// The watcher is taking the tree in (see [`Watcher::attach`]).
     attaching: bool,
     deletion: Option<DeleteJob>,
-    /// Deletion messages received while waiting, not handled yet.
-    delete_ready: VecDeque<DeleteMsg>,
     /// Measures the file system of the open directory; `None` for imported
     /// data, which may not be of this system.
     disk: Option<DiskProbe>,
@@ -341,7 +338,6 @@ impl Engine {
             watched: None,
             attaching: false,
             deletion: None,
-            delete_ready: VecDeque::new(),
             disk: None,
             open: None,
             sort: Sort::default(),
@@ -545,7 +541,6 @@ impl Engine {
             job,
             builder,
             kind,
-            ready: VecDeque::new(),
             items: 0,
             current: Vec::new(),
             checked: false,
@@ -611,13 +606,10 @@ impl Engine {
             return Ok(());
         };
         let start = Instant::now();
-        let mut finished = None;
+        let mut ended = false;
         while start.elapsed() < LOAD_BUDGET {
-            let Some(msg) = l.ready.pop_front().or_else(|| l.job.recv(Duration::ZERO)) else {
-                break;
-            };
-            match msg {
-                ScanMsg::Batch(events) => {
+            match l.job.poll() {
+                Next::Message(ScanMsg::Batch(events)) => {
                     let mut events = events.into_iter();
                     let mut applied = 0u32;
                     for event in events.by_ref() {
@@ -630,16 +622,17 @@ impl Engine {
                     // The rest comes first next time.
                     let rest: Vec<_> = events.collect();
                     if !rest.is_empty() {
-                        l.ready.push_front(ScanMsg::Batch(rest));
+                        l.job.put_back(ScanMsg::Batch(rest));
                     }
                     self.listing_stale = true;
                 }
-                ScanMsg::Progress(report) => {
+                Next::Message(ScanMsg::Progress(report)) => {
                     l.items = report.items;
                     l.current = report.current;
                 }
-                ScanMsg::Finished(outcome) => {
-                    finished = Some(outcome);
+                Next::Nothing => break,
+                Next::Ended => {
+                    ended = true;
                     break;
                 }
             }
@@ -666,8 +659,8 @@ impl Engine {
                 self.set_open(root);
             }
         }
-        if let Some(outcome) = finished {
-            self.finish_loading(outcome)?;
+        if ended {
+            self.finish_loading()?;
         }
         Ok(())
     }
@@ -685,11 +678,12 @@ impl Engine {
         self.clear(l.builder);
     }
 
-    fn finish_loading(&mut self, outcome: Outcome) -> Result<(), String> {
+    /// The loading job has ended and all its data is applied.
+    fn finish_loading(&mut self) -> Result<(), String> {
         let Loading {
             job, builder, kind, ..
         } = self.loading.take().expect("loading");
-        job.finish();
+        let outcome = job.finish();
         self.listing_stale = true;
         match (kind, outcome) {
             (
@@ -806,20 +800,13 @@ impl Engine {
             let Some(job) = &mut self.deletion else {
                 return;
             };
-            let Some(msg) = self
-                .delete_ready
-                .pop_front()
-                .or_else(|| job.recv(Duration::ZERO))
-            else {
-                return;
-            };
-            match msg {
-                DeleteMsg::Progress(node) => {
+            match job.poll() {
+                Next::Message(DeleteMsg::Progress(node)) => {
                     let path = self.tree.path_of(node);
                     self.send(Update::Delete(DeleteUpdate::Progress(path)));
                 }
-                DeleteMsg::Removed(nodes) => self.apply_removals(&nodes),
-                DeleteMsg::Failed { node, error, reply } => {
+                Next::Message(DeleteMsg::Removed(nodes)) => self.apply_removals(&nodes),
+                Next::Message(DeleteMsg::Failed { node, error, reply }) => {
                     let path = self.tree.path_of(node);
                     self.send(Update::Delete(DeleteUpdate::Failed {
                         path,
@@ -827,8 +814,10 @@ impl Engine {
                         reply,
                     }));
                 }
-                DeleteMsg::Finished { ignore_all, .. } => {
-                    self.deletion
+                Next::Nothing => return,
+                Next::Ended => {
+                    let Deleted { ignore_all, .. } = self
+                        .deletion
                         .take()
                         .expect("a deletion is running")
                         .finish();
@@ -1113,15 +1102,11 @@ impl Engine {
     fn wait(&mut self) {
         let encoding = self.saver.as_ref().is_some_and(Saver::encoding);
         if let Some(l) = &mut self.loading {
-            if let Some(msg) = l.job.recv(WAIT) {
-                l.ready.push_back(msg);
-            }
+            l.job.wait(WAIT);
             return;
         }
         if let Some(job) = &mut self.deletion {
-            if let Some(msg) = job.recv(WAIT) {
-                self.delete_ready.push_back(msg);
-            }
+            job.wait(WAIT);
             return;
         }
         if encoding || self.attaching {
@@ -1152,5 +1137,221 @@ impl Engine {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => self.queued.push_back(Command::Quit),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::CacheChoice;
+    use std::fmt::Write;
+    use std::fs;
+    use std::io::Cursor;
+    use std::path::Path;
+
+    /// An engine on `start`, with everything it has said so far.
+    struct Running {
+        engine: EngineHandle,
+        activity: Option<Activity>,
+        listing: Option<Arc<Listing>>,
+        messages: Vec<String>,
+        fatal: bool,
+        cached: bool,
+    }
+
+    impl Running {
+        fn new(start: Start) -> Running {
+            let setup = Setup {
+                start,
+                scan: ScanOptions::default(),
+                extended: false,
+                update_delay: Duration::from_millis(10),
+            };
+            Running {
+                engine: EngineHandle::spawn(setup, Waker::new().unwrap()).unwrap(),
+                activity: None,
+                listing: None,
+                messages: Vec::new(),
+                fatal: false,
+                cached: false,
+            }
+        }
+
+        fn import(reader: impl io::Read + Send + 'static) -> Running {
+            Running::new(Start::Import {
+                reader: Box::new(reader),
+                name: b"file.json".to_vec(),
+            })
+        }
+
+        fn scan(dir: &Path, cache: &Path) -> Running {
+            Running::new(Start::Scan {
+                root: Root::open(dir).unwrap(),
+                cache: CacheDir::locate(&CacheChoice::Dir(cache.to_owned())).unwrap(),
+            })
+        }
+
+        /// Takes updates until `done`; a panic of the engine is passed on.
+        fn until(&mut self, what: &str, done: impl Fn(&Running) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !done(self) {
+                match self.engine.try_recv().unwrap() {
+                    Some(Update::Listing(l)) => self.listing = Some(l),
+                    Some(Update::NoListing) => self.listing = None,
+                    Some(Update::Status(s)) => self.activity = Some(s.activity),
+                    Some(Update::Message(m)) => self.messages.push(m),
+                    Some(Update::Fatal) => self.fatal = true,
+                    Some(Update::CachedSince(_)) => self.cached = true,
+                    Some(_) => {}
+                    None => {
+                        assert!(Instant::now() < deadline, "the engine never got to: {what}");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+
+        fn until_imported(&mut self) {
+            self.until("imported", |r| {
+                matches!(r.activity, Some(Activity::Imported { .. }))
+            });
+        }
+
+        fn until_current(&mut self) {
+            self.until("current", |r| r.activity == Some(Activity::Current));
+        }
+
+        fn names(&self) -> Vec<&[u8]> {
+            let listing = self.listing.as_ref().expect("a directory is listed");
+            listing.entries.iter().map(|e| &*e.name).collect()
+        }
+    }
+
+    /// The job is over long before its items are applied: they come in one
+    /// batch, each a link to the same file in a directory of its own, which
+    /// is compared with all links before it. The engine takes many turns to
+    /// apply them, and waits between any two.
+    #[test]
+    fn a_job_may_end_long_before_its_items_are_applied() {
+        const DIRS: usize = 1300;
+        let mut export = r#"[1,0,{},[{"name":"/r","dev":1}"#.to_owned();
+        for i in 0..DIRS {
+            write!(
+                export,
+                r#",[{{"name":"d{i}"}},{{"name":"f","ino":7,"hlnkc":true,"dsize":512}}]"#
+            )
+            .unwrap();
+        }
+        export.push_str("]]");
+        let mut r = Running::import(Cursor::new(export));
+        r.until_imported();
+        assert_eq!(r.names().len(), DIRS);
+        assert_eq!(r.listing.as_ref().unwrap().dir.size, 512);
+        r.engine.finish().unwrap();
+    }
+
+    #[test]
+    fn an_import_that_fails_says_why() {
+        let mut r = Running::import(Cursor::new(r#"[1,0,{},[{"name":"/r"},{"name":"#));
+        r.until("the failure", |r| r.fatal);
+        assert_eq!(r.messages.len(), 1);
+        assert!(
+            r.messages[0].starts_with("Can't load file.json: Line 1 byte "),
+            "{:?}",
+            r.messages
+        );
+        assert!(r.listing.is_none());
+        r.engine.finish().unwrap();
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_read_says_why() {
+        struct Unreadable;
+        impl io::Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let mut r = Running::import(Unreadable);
+        r.until("the failure", |r| r.fatal);
+        let eio = strerror(&io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(
+            r.messages,
+            [format!("Can't load file.json: Read error: {eio}.")]
+        );
+        r.engine.finish().unwrap();
+    }
+
+    /// Quitting abandons a job that is still running, here one that waits
+    /// for its input: the engine does not wait for it.
+    #[test]
+    fn quitting_abandons_a_running_job() {
+        struct Endless {
+            head: Cursor<&'static [u8]>,
+            _open: Sender<()>,
+            more: Receiver<()>,
+        }
+        impl io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.head.read(buf)? {
+                    0 => {
+                        self.more.recv().expect("the other end is held open");
+                        Ok(0)
+                    }
+                    n => Ok(n),
+                }
+            }
+        }
+        let (open, more) = mpsc::channel();
+        let mut r = Running::import(Endless {
+            head: Cursor::new(br#"[1,0,{},[{"name":"/r"},"#),
+            _open: open,
+            more,
+        });
+        r.until("loading", |r| {
+            matches!(r.activity, Some(Activity::Loading { .. }))
+        });
+        r.engine.finish().unwrap();
+    }
+
+    #[test]
+    fn an_empty_directory_is_loaded_from_its_cache() {
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for cached in [false, true] {
+            let mut r = Running::scan(dir.path(), cache.path());
+            r.until_current();
+            assert_eq!(r.cached, cached);
+            assert!(r.names().is_empty());
+            r.engine.finish().unwrap();
+        }
+    }
+
+    /// The cache's job is cancelled when the directory turns out to be
+    /// another one, which is then scanned.
+    #[test]
+    fn loading_the_cache_of_a_replaced_directory_is_cancelled() {
+        let (temp, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("old"), "").unwrap();
+        let mut r = Running::scan(&dir, cache.path());
+        r.until_current();
+        r.engine.finish().unwrap();
+
+        fs::rename(&dir, temp.path().join("before")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("new"), "").unwrap();
+        let mut r = Running::scan(&dir, cache.path());
+        r.until_current();
+        assert!(!r.cached);
+        assert!(
+            r.messages
+                .iter()
+                .any(|m| m.ends_with("is not the directory that was cached; scanning it.")),
+            "{:?}",
+            r.messages
+        );
+        assert_eq!(r.names(), [b"new"]);
+        r.engine.finish().unwrap();
     }
 }

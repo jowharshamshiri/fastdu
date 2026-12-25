@@ -11,13 +11,13 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use crate::model::{NodeId, Tree};
 use crate::scan::Cancel;
 use crate::sys;
+use crate::worker::{Stoppable, Worker};
 
 /// What to do after a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +221,7 @@ pub fn execute(
 /// How often progress and removals are passed on.
 const REPORT_INTERVAL: Duration = Duration::from_millis(50);
 
+/// What a job sends while it runs; all removals come before it ends.
 #[derive(Debug)]
 pub enum DeleteMsg {
     /// The node being deleted.
@@ -234,8 +235,14 @@ pub enum DeleteMsg {
         error: io::Error,
         reply: Sender<Decision>,
     },
-    /// The last message; all removals have been sent before it.
-    Finished { outcome: Outcome, ignore_all: bool },
+}
+
+/// How a deletion ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deleted {
+    pub outcome: Outcome,
+    /// The "ignore all errors" choice as it is now.
+    pub ignore_all: bool,
 }
 
 struct ChannelReport {
@@ -295,73 +302,27 @@ fn clone_error(e: &io::Error) -> io::Error {
     }
 }
 
+/// A deletion stops after the item it is working on.
+impl Stoppable for Deleted {}
+
 /// A deletion running on a background thread.
-pub struct DeleteJob {
-    rx: Receiver<DeleteMsg>,
-    cancel: Cancel,
-    thread: Option<JoinHandle<()>>,
-}
+pub type DeleteJob = Worker<DeleteMsg, Deleted>;
 
 impl DeleteJob {
     pub fn spawn(plan: DeletePlan, ignore_all: bool) -> io::Result<DeleteJob> {
-        let (tx, rx) = mpsc::channel();
-        let cancel = Cancel::new();
-        let job_cancel = cancel.clone();
-        let thread = thread::Builder::new()
-            .name("fastdu-delete".to_owned())
-            .spawn(move || {
-                let mut ignore_all = ignore_all;
-                let mut report = ChannelReport {
-                    tx,
-                    removed: Vec::new(),
-                    last_sent: Instant::now(),
-                };
-                let outcome = execute(&plan, &job_cancel, &mut ignore_all, &mut report);
-                report.send_removed();
-                report.send(DeleteMsg::Finished {
-                    outcome,
-                    ignore_all,
-                });
-            })?;
-        Ok(DeleteJob {
-            rx,
-            cancel,
-            thread: Some(thread),
-        })
-    }
-
-    /// Asks the job to stop after the item it is working on. Its
-    /// [`DeleteMsg::Finished`] message still follows.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
-    }
-
-    /// The next message, waiting at most `timeout`.
-    pub fn recv(&mut self, timeout: Duration) -> Option<DeleteMsg> {
-        match self.rx.recv_timeout(timeout) {
-            Ok(msg) => Some(msg),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => {
-                let thread = self.thread.take().expect("job thread joined twice");
-                match thread.join() {
-                    Err(panic) => std::panic::resume_unwind(panic),
-                    Ok(()) => unreachable!("delete job ended without reporting"),
-                }
+        Worker::start("fastdu-delete", move |tx, cancel| {
+            let mut ignore_all = ignore_all;
+            let mut report = ChannelReport {
+                tx: tx.clone(),
+                removed: Vec::new(),
+                last_sent: Instant::now(),
+            };
+            let outcome = execute(&plan, cancel, &mut ignore_all, &mut report);
+            report.send_removed();
+            Deleted {
+                outcome,
+                ignore_all,
             }
-        }
-    }
-
-    /// Waits for the thread after its [`DeleteMsg::Finished`] message.
-    pub fn finish(mut self) {
-        let thread = self.thread.take().expect("job thread joined twice");
-        if let Err(panic) = thread.join() {
-            std::panic::resume_unwind(panic);
-        }
-    }
-}
-
-impl Drop for DeleteJob {
-    fn drop(&mut self) {
-        self.cancel.cancel();
+        })
     }
 }
