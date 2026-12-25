@@ -717,7 +717,7 @@ fn a_replaced_directory_is_scanned_instead_of_using_its_cache() {
     fs::rename(d.path().join("big2"), d.path().join("big")).unwrap();
     let env = [("XDG_CACHE_HOME", cache.path().to_str().unwrap())];
     let mut t = Tui::spawn_env(&["big"], d.path(), 24, 80, &env);
-    t.wait_for("is not the directory that was");
+    t.wait_for_words("is not the directory that was cached; scanning it.");
     t.send(" ");
     t.wait_for(" other");
     assert!(!t.screen().contains(" f1"));

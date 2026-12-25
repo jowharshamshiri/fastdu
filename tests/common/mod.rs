@@ -144,6 +144,19 @@ impl Tui {
         self.wait_until(&format!("screen to contain {text:?}"), |s| s.contains(text));
     }
 
+    /// Waits until the screen contains the words of `text` one after the
+    /// other, whatever lines a dialog wraps them at: what precedes them,
+    /// such as a path, may be of any length.
+    pub fn wait_for_words(&self, text: &str) {
+        self.wait_until(&format!("screen to contain the words {text:?}"), |s| {
+            let words: Vec<&str> = s
+                .split(|c: char| c.is_whitespace() || c == '│')
+                .filter(|w| !w.is_empty())
+                .collect();
+            words.join(" ").contains(text)
+        });
+    }
+
     pub fn wait_until(&self, what: &str, pred: impl Fn(&str) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
