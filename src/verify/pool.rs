@@ -70,6 +70,13 @@ pub struct Pool {
     results: Receiver<Response>,
 }
 
+/// Ends the program's use of a pool that lost a worker. A closed result
+/// channel means the same as [`Shared::panicked`]: until the pool is dropped,
+/// a worker ends only by panicking.
+fn worker_panicked() -> ! {
+    panic!("a verification thread panicked")
+}
+
 impl Pool {
     pub fn spawn(threads: usize, reader: DirReader, cancel: Cancel) -> io::Result<Pool> {
         let shared = Arc::new(Shared {
@@ -115,10 +122,9 @@ impl Pool {
     }
 
     fn check_workers(&self) {
-        assert!(
-            !self.shared.panicked.load(Ordering::SeqCst),
-            "a verification thread panicked"
-        );
+        if self.shared.panicked.load(Ordering::SeqCst) {
+            worker_panicked();
+        }
     }
 
     /// The next result, if one is ready.
@@ -127,7 +133,7 @@ impl Pool {
         match self.results.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => unreachable!("verification threads ended early"),
+            Err(TryRecvError::Disconnected) => worker_panicked(),
         }
     }
 
@@ -141,7 +147,7 @@ impl Pool {
                 self.check_workers();
                 None
             }
-            Err(RecvTimeoutError::Disconnected) => unreachable!("verification threads ended early"),
+            Err(RecvTimeoutError::Disconnected) => worker_panicked(),
         }
     }
 }
@@ -255,6 +261,7 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::time::Duration;
 
     fn summary(read: DirRead) -> Vec<(Vec<u8>, Flags, u64, u64, bool)> {
@@ -313,5 +320,44 @@ mod tests {
         assert_eq!(shared, summary(alone));
         // One reading, one response.
         assert!(pool.recv_timeout(Duration::from_millis(100)).is_none());
+    }
+
+    /// The threads panic after the pool was found sound and while a result is
+    /// waited for: what ends the wait is the channel they leave closed.
+    #[test]
+    fn threads_that_all_panic_while_waited_for_are_said_to_have() {
+        let threads = 2;
+        let cancel = Cancel::new();
+        let reader = DirReader::new(ScanOptions::default(), 0, cancel.clone());
+        let pool = Pool::spawn(threads, reader, cancel).unwrap();
+        let mut tree = Tree::new(false);
+        let root = tree.insert(Attach::Root, NewNode::default());
+        let node = tree.node_ref(root);
+        let shared = Arc::clone(&pool.shared);
+        let breaker = thread::spawn(move || {
+            // By then the other side waits.
+            thread::sleep(Duration::from_millis(200));
+            let mut q = shared.queue.lock().unwrap();
+            for _ in 0..threads {
+                // Reading a path that is not absolute panics.
+                let path = b"relative".to_vec();
+                q.jobs.push_back(Job::Read(Request { node, path }));
+            }
+            drop(q);
+            shared.ready.notify_all();
+        });
+        let said = |receive: &dyn Fn() -> Option<Response>| {
+            let panic = catch_unwind(AssertUnwindSafe(|| receive().is_some()))
+                .expect_err("no result comes from threads that panicked");
+            (panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .expect("a panic with a message")
+        };
+        assert_eq!(
+            said(&|| pool.recv_timeout(Duration::from_secs(60))),
+            "a verification thread panicked"
+        );
+        breaker.join().unwrap();
+        assert_eq!(said(&|| pool.try_recv()), "a verification thread panicked");
     }
 }
