@@ -877,42 +877,49 @@ fn the_panel_shows_the_size_and_free_space_of_the_file_system_on_screen() {
     quit(t);
 }
 
-/// /dev and /dev/pts are different file systems on Linux: devpts has no
-/// space of its own, devtmpfs has some.
-#[cfg(target_os = "linux")]
+/// /dev is a file system of its own on Linux (devtmpfs, or a tmpfs in a
+/// container) and on FreeBSD (devfs).
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn the_disk_line_follows_the_view_to_another_file_system() {
     use std::os::unix::fs::MetadataExt;
+    let root = Path::new("/");
     let dev = Path::new("/dev");
-    let pts = Path::new("/dev/pts");
     assert_ne!(
+        fs::metadata(root).unwrap().dev(),
         fs::metadata(dev).unwrap().dev(),
-        fs::metadata(pts).unwrap().dev(),
-        "/dev/pts is expected to be a file system of its own"
+        "/dev is expected to be a file system of its own"
     );
     assert_ne!(
+        df(root).0,
         df(dev).0,
-        df(pts).0,
-        "/dev and /dev/pts are expected to differ in size"
+        "/ and /dev are expected to differ in size"
     );
-    // Where `pts` is when the listing is sorted by name.
-    let mut names: Vec<Vec<u8>> = fs::read_dir(dev)
+    // Where `dev` is when the listing is sorted by name.
+    let mut names: Vec<String> = fs::read_dir(root)
         .unwrap()
-        .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    let index = names.iter().position(|n| n == b"pts").unwrap();
+    let index = names.iter().position(|n| n == "dev").unwrap();
+    // Only /dev is read: the rest of the machine is listed as excluded.
+    let excludes: Vec<String> = names
+        .iter()
+        .filter(|n| *n != "dev")
+        .map(|n| format!("--exclude=/{n}"))
+        .collect();
+    let args: Vec<&str> = excludes.iter().map(String::as_str).collect();
 
-    let mut t = start(&[], dev);
-    wait_for_disk_of(&t, 23, dev);
+    let mut t = start(&args, root);
+    wait_for_disk_of(&t, 23, root);
     t.send("n");
     t.send("\x1b[H");
     t.send(&DOWN.repeat(index));
     t.send(ENTER);
-    t.wait_until("/dev/pts on screen", |_| t.row(1).contains("--- /dev/pts "));
-    wait_for_disk_of(&t, 23, pts);
-    t.send(LEFT);
     t.wait_until("/dev on screen", |_| t.row(1).contains("--- /dev "));
     wait_for_disk_of(&t, 23, dev);
+    t.send(LEFT);
+    t.wait_until("/ on screen", |_| t.row(1).contains("--- / "));
+    wait_for_disk_of(&t, 23, root);
     quit(t);
 }
