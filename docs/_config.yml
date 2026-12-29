@@ -1,0 +1,32 @@
+# The site https://docs.bahramj.com/fastdu/, built from this folder by Jekyll with the gems
+# Gemfile.lock names.
+
+title: fastdu
+description: An interactive disk usage analyzer for the terminal.
+theme: jekyll-theme-primer
+url: https://docs.bahramj.com
+baseurl: /fastdu
+
+# Every page has a directory URL (/fastdu/keys/). A link to another page names its Markdown file,
+# as on GitHub.
+permalink: pretty
+
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
+  - jekyll-relative-links
+
+exclude:
+  - Gemfile
+  - Gemfile.lock
+
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
+
+# The theme imports its styles the way Sass is retiring.
+sass:
+  quiet_deps: true
+  silence_deprecations: ["import"]
